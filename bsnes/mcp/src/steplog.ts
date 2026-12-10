@@ -1,0 +1,250 @@
+// The step log: a record, appended to a file, for every answer of the debug API that says where a CPU
+// is. A session that walks code by hand fills the log by stepping; nothing is typed into it.
+//
+// The file is JSON Lines, one record a line, at the path in the BSNES_STEP_LOG environment variable.
+// With the variable unset nothing is logged and every tool works as before.
+//
+// A record:
+//
+//   seq         the record's number in the file, counting from 1. A new server goes on from the last
+//               record in the file, so the order of records is their seq.
+//   time        when it was written (UTC, ISO 8601)
+//   session     when the server that wrote it started: one value per server run
+//   tool        the MCP tool whose answer this is
+//   kind        step        one single step: exactly one instruction of `cpu` was asked for
+//               step_over   a step over (a call runs to its return)
+//               step_out    a run to the return of the current routine
+//               run_to      a run to the next vblank, hblank, NMI or IRQ (`until` says which)
+//               break       the emulator was paused on request
+//               stop        a paused status: a breakpoint hit, or any other pause, seen by polling
+//               movie_stop  a movie stopped at a breakpoint
+//               movie_end   a movie played to its end
+//               Only `step` is a single step. A step made by bsnes_step_run is a `step` like any
+//               other, with via = "run".
+//   cpu         "cpu" (the S-CPU) or "smp" (the SPC700): the CPU the record is about
+//   event       the break event the answer carried: CPUStep, SMPStep, BreakpointHit or None. A single
+//               step that ran as asked has CPUStep (SMPStep on the SPC700); any other event means
+//               something else ended it.
+//   pc, bytes, line, regs
+//               for step, step_over, step_out and run_to: the instruction the command started on (its
+//               address, its bytes in hex, its disassembly line) and the registers before it executed
+//   next, next_line, next_regs
+//               where that CPU is afterwards: the address of the instruction it will execute next, that
+//               instruction's disassembly line, and the registers there
+//   breakpoint  the breakpoint that fired, when one did
+//   movie, frame
+//               the movie last played through this server, and the frames since it began. Absent when
+//               no movie has been played since the last reset, power cycle or cartridge or state load.
+//   frame_total frames since bsnes started
+//
+// Addresses are as the emulator gives them: an S-CPU address may be a mirror ($00:8000 for $C0:8000).
+// canonical() below maps one to the address a listing uses.
+import { appendFileSync, existsSync, mkdirSync, openSync, readSync, closeSync, fstatSync } from "node:fs";
+import { dirname } from "node:path";
+
+export type Cpu = "cpu" | "smp";
+export type Api = (method: "GET" | "POST" | "PUT" | "DELETE", path: string, body?: unknown) => Promise<any>;
+
+/** The address an S-CPU address reaches, as a listing writes it: ROM in $C0-$FF, work RAM in $7E-$7F. */
+export function canonical(addr: number): number {
+  const bank = (addr >> 16) & 0xFF, off = addr & 0xFFFF;
+  if (bank === 0x7E || bank === 0x7F) return addr & 0xFFFFFF;
+  const system = bank <= 0x3F || (bank >= 0x80 && bank <= 0xBF);     // banks with RAM and registers below $8000
+  if (system && off < 0x2000) return 0x7E0000 | off;
+  if (system && off < 0x8000) return addr & 0xFFFFFF;                // registers, save memory: itself
+  return 0xC00000 | ((bank & 0x3F) << 16) | off;
+}
+
+/** True for an instruction that calls a subroutine. */
+export function isCall(cpu: Cpu, opcode: number): boolean {
+  if (cpu === "cpu") return opcode === 0x20 || opcode === 0x22 || opcode === 0xFC;      // JSR, JSL, JSR (abs,X)
+  return opcode === 0x3F || opcode === 0x4F || (opcode & 0x0F) === 0x01;                // CALL, PCALL, TCALL n
+}
+
+/** True for an instruction that returns from a subroutine or an interrupt. */
+export function isReturn(cpu: Cpu, opcode: number): boolean {
+  if (cpu === "cpu") return opcode === 0x60 || opcode === 0x6B || opcode === 0x40;      // RTS, RTL, RTI
+  return opcode === 0x6F || opcode === 0x7F;                                            // RET, RETI
+}
+
+const hexBytes = (bytes: number[]) => bytes.map(b => b.toString(16).toUpperCase().padStart(2, "0")).join("");
+
+/** The log file. append() never throws: a tool's answer does not depend on the log. */
+export class StepLog {
+  private seq = 0;
+  private readonly session: string;
+  private needsNewline = false;
+
+  constructor(private readonly path: string | undefined, private readonly now: () => Date = () => new Date()) {
+    this.session = this.now().toISOString();
+    if (!path) return;
+    try {
+      if (existsSync(path)) this.readTail(path);
+    } catch { /* an unreadable file: start numbering again rather than fail */ }
+  }
+
+  /** The seq of the last whole record, and whether the file ends in the middle of a line. */
+  private readTail(path: string): void {
+    const fd = openSync(path, "r");
+    try {
+      const size = fstatSync(fd).size;
+      const want = Math.min(size, 1 << 16);
+      const buf = Buffer.alloc(want);
+      readSync(fd, buf, 0, want, size - want);
+      const text = buf.toString("utf8");
+      this.needsNewline = want > 0 && !text.endsWith("\n");
+      for (const line of text.split("\n").reverse()) {
+        try {
+          const seq = JSON.parse(line).seq;
+          if (Number.isInteger(seq)) { this.seq = seq; break; }
+        } catch { /* a cut line, or the first line of the tail read from its middle */ }
+      }
+    } finally { closeSync(fd); }
+  }
+
+  /** Appends one record and returns it as written, or null when nothing is logged. */
+  append(fields: Record<string, unknown>): Record<string, unknown> | null {
+    if (!this.path) return null;
+    try {
+      const record = { seq: this.seq + 1, time: this.now().toISOString(), session: this.session, ...fields };
+      mkdirSync(dirname(this.path), { recursive: true });
+      appendFileSync(this.path, (this.needsNewline ? "\n" : "") + JSON.stringify(record) + "\n", "utf8");
+      this.needsNewline = false;
+      this.seq += 1;
+      return record;
+    } catch {
+      return null;
+    }
+  }
+}
+
+/** Which CPU a paused answer is about: the SPC700 for its own step or a breakpoint on its memory. */
+function cpuOfStop(answer: any): Cpu {
+  if (answer?.breakEvent === "SMPStep") return "smp";
+  const source = answer?.breakpoint?.source;
+  if (answer?.breakEvent === "BreakpointHit" && (source === "APURAM" || source === "DSP")) return "smp";
+  return "cpu";
+}
+
+export interface RunOptions { cpu: Cpu; count: number; lo?: string; hi?: string; over_calls?: boolean }
+export interface RunResult { steps: number; stopped: string; lines: string[]; next: string }
+
+/** Turns answers of the debug API into log records, and makes the stepping calls that need two. */
+export class Recorder {
+  private movie: { path: string; startFrame: number } | null = null;
+  private expectStop = true;                       // the emulator may have moved since the last record
+  private last: Partial<Record<Cpu, string>> = {};
+
+  constructor(private readonly api: Api, private readonly log: StepLog) {}
+
+  /** A reset, power cycle, or cartridge or state load: the movie is no longer what is playing. */
+  forgetMovie(): void { this.movie = null; this.expectStop = true; }
+
+  /** The emulator was let run, or its state was changed: the next paused status is news. */
+  noteRunning(): void { this.expectStop = true; }
+
+  private after(cpu: Cpu, answer: any): Record<string, unknown> {
+    const out: Record<string, unknown> = cpu === "cpu"
+      ? { next: answer?.opcodeAddr, next_line: answer?.disasm, next_regs: answer?.cpu?.registers }
+      : { next: answer?.smpOpcodeAddr ?? answer?.smp?.registers?.pc, next_line: answer?.smpDisasm, next_regs: answer?.smp?.registers };
+    if (answer?.breakpoint) out.breakpoint = answer.breakpoint;
+    if (typeof answer?.frame === "number") {
+      if (this.movie) { out.movie = this.movie.path; out.frame = answer.frame - this.movie.startFrame; }
+      out.frame_total = answer.frame;
+    }
+    return out;
+  }
+
+  private write(cpu: Cpu, fields: Record<string, unknown>): void {
+    this.log.append(fields);
+    this.last[cpu] = `${fields.next}/${fields.event}`;
+    this.expectStop = false;
+  }
+
+  /** The instruction `cpu` is about to execute, and its registers. */
+  private async before(cpu: Cpu): Promise<{ pc: string; bytes: string; line: string; regs: Record<string, unknown>; opcode: number; comment?: string }> {
+    const ins = await this.api("GET", `/${cpu}/disassemble`);
+    const state = await this.api("GET", `/${cpu}/registers`);
+    const regs: Record<string, unknown> = { ...state.registers };
+    if (cpu === "cpu") regs.e = state.flags?.e ? 1 : 0;
+    return { pc: String(ins.addr).toUpperCase(), bytes: hexBytes(ins.bytes ?? []), line: ins.text, regs,
+             opcode: (ins.bytes ?? [0])[0], comment: ins.comment };
+  }
+
+  /** Makes one stepping call and logs it: what it started on, and where the CPU is afterwards. */
+  async stepped(tool: string, kind: "step" | "step_over" | "step_out" | "run_to", cpu: Cpu, path: string,
+                extra: Record<string, unknown> = {}): Promise<any> {
+    let b: Awaited<ReturnType<Recorder["before"]>> | null = null;
+    try { b = await this.before(cpu); } catch { /* not paused: let the step itself say so */ }
+    const answer = await this.api("POST", path);
+    if (b) {
+      this.write(cpu, { tool, kind, cpu, event: answer?.breakEvent, pc: b.pc, bytes: b.bytes, line: b.line, regs: b.regs,
+                        ...this.after(cpu, answer), ...extra });
+    }
+    return answer;
+  }
+
+  /** bsnes_break's answer. Only the S-CPU: the SPC700 runs on after a plain break. */
+  logBreak(tool: string, answer: any): void {
+    if (!answer?.opcodeAddr) return;
+    this.write("cpu", { tool, kind: "break", cpu: "cpu", event: answer.breakEvent, ...this.after("cpu", answer) });
+  }
+
+  /** bsnes_get_status's answer: a record the first time a pause is seen, none while nothing moved. */
+  logStatus(tool: string, answer: any): void {
+    if (!answer?.paused) { if (answer?.paused === false) this.expectStop = true; return; }
+    if (!answer.opcodeAddr) return;
+    const cpu = cpuOfStop(answer);
+    const fields: Record<string, unknown> = { tool, kind: "stop", cpu, event: answer.breakEvent, ...this.after(cpu, answer) };
+    if (!this.expectStop && this.last[cpu] === `${fields.next}/${fields.event}`) return;
+    this.write(cpu, fields);
+  }
+
+  /** bsnes_play_movie's answer: the movie becomes the one playing, and its stop or its end is logged. */
+  logMovie(tool: string, answer: any): void {
+    if (typeof answer?.played !== "string") return;
+    this.movie = { path: answer.played, startFrame: typeof answer.startFrame === "number" ? answer.startFrame : 0 };
+    if (!answer.opcodeAddr) return;
+    const cpu = answer.stopped === "breakpoint" ? cpuOfStop(answer) : "cpu";
+    this.write(cpu, { tool, kind: answer.stopped === "breakpoint" ? "movie_stop" : "movie_end", cpu, event: answer.breakEvent,
+                      ...this.after(cpu, answer) });
+  }
+
+  /**
+   * Single-steps a run of instructions. Before each one it stops if the instruction is outside
+   * [lo, hi], is a return, or is a call (unless over_calls, which steps over it); and it stops once
+   * `count` instructions have executed, or when a step ends with anything but its own step event.
+   * Every instruction it executes is logged as a single step. `next` is the instruction it stopped on.
+   */
+  async stepRun(tool: string, o: RunOptions): Promise<RunResult> {
+    const cpu = o.cpu;
+    const own = cpu === "cpu" ? "CPUStep" : "SMPStep";
+    const into = cpu === "cpu" ? "/step/into" : "/smp/step/into";
+    const over = cpu === "cpu" ? "/step/over" : "/smp/step/over";
+    const place = (hex: string) => (cpu === "cpu" ? canonical(parseInt(hex, 16)) : parseInt(hex, 16) & 0xFFFF);
+    const lo = o.lo !== undefined ? place(o.lo) : null, hi = o.hi !== undefined ? place(o.hi) : null;
+    const lines: string[] = [];
+    let steps = 0, stopped = "count";
+    for (;;) {
+      const b = await this.before(cpu);
+      const shown = b.line + (b.comment ? ` ; ${b.comment}` : "");
+      const at = place(b.pc);
+      const call = isCall(cpu, b.opcode);
+      if ((lo !== null && at < lo) || (hi !== null && at > hi)) stopped = "outside";
+      else if (isReturn(cpu, b.opcode)) stopped = "return";
+      else if (call && !o.over_calls) stopped = "call";
+      else if (steps >= o.count) stopped = "count";
+      else {
+        const answer = await this.api("POST", call ? over : into);
+        const fields: Record<string, unknown> = { tool, kind: call ? "step_over" : "step", cpu, event: answer?.breakEvent, pc: b.pc,
+                                                  bytes: b.bytes, line: b.line, regs: b.regs, ...this.after(cpu, answer), via: "run" };
+        this.write(cpu, fields);
+        lines.push(`${shown} -> ${fields.next}`);
+        steps += 1;
+        if (answer?.breakEvent !== own) { stopped = String(answer?.breakEvent); const n = await this.before(cpu); return { steps, stopped, lines, next: n.line }; }
+        continue;
+      }
+      return { steps, stopped, lines, next: shown };
+    }
+  }
+}

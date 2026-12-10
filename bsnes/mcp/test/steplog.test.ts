@@ -1,0 +1,362 @@
+// Tests for src/steplog.ts: the step log, the records, and the run of single steps.
+//
+//   node_modules/.bin/tsx --test test/*.test.ts
+//
+// Nothing here needs bsnes: the debug API is a small made-up machine.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, existsSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { canonical, isCall, isReturn, StepLog, Recorder } from "../src/steplog.js";
+
+// ---- a made-up machine ---------------------------------------------------------------------
+
+type Ins = { bytes: number[]; text: string; next: (m: Fake) => number; comment?: string };
+
+/** One CPU of the fake machine: a program by address, a program counter, a frame count. */
+class Fake {
+  pc: number;
+  x = 0x0600;
+  frame = 1000;
+  calls: string[] = [];
+  breakNext: string | null = null;      // the next step ends with this break event instead
+  constructor(public program: Map<number, Ins>, start: number, public smpProgram = new Map<number, Ins>(), public smpPc = 0x0200) {
+    this.pc = start;
+  }
+  private regs() {
+    return { registers: { pc: this.hex(this.pc, 6), a: "0000", x: this.hex(this.x, 4), y: "00FE", s: "01F4", d: "0000", db: "7E", p: "07" },
+             flags: { e: false, n: false, v: false, m: false, x: false, d: false, i: true, z: true, c: true } };
+  }
+  private smpRegs() {
+    return { registers: { pc: this.hex(this.smpPc, 4), a: "00", x: "12", y: "00", sp: "FF", p: "4A" },
+             flags: { n: false, v: true, p: false, b: false, h: true, i: false, z: true, c: false } };
+  }
+  hex(n: number, w: number) { return n.toString(16).toUpperCase().padStart(w, "0"); }
+  private line(at: number) {
+    const i = this.program.get(at);
+    return `${at.toString(16).padStart(6, "0")} ${i ? i.text : "???"} A:0000 X:${this.x.toString(16).padStart(4, "0")} Y:00fe S:01f4 D:0000 DB:7e .....IZC V: 52 H:329 F:30`;
+  }
+  private smpLine(at: number) {
+    const i = this.smpProgram.get(at);
+    return `..${at.toString(16).padStart(4, "0")} ${i ? i.text : "???"} A:00 X:12 Y:00 SP:01ff YA:0000 .V..H.Z.`;
+  }
+  breakResult(event: string) {
+    return { paused: true, breakEvent: event, breakpointHit: 0, opcodeAddr: this.hex(this.pc, 6), disasm: this.line(this.pc),
+             cpu: this.regs(), smp: this.smpRegs(), smpOpcodeAddr: this.hex(this.smpPc, 4), smpDisasm: this.smpLine(this.smpPc),
+             frame: this.frame };
+  }
+  api = async (method: string, path: string, _body?: unknown): Promise<any> => {
+    this.calls.push(`${method} ${path}`);
+    const ins = this.program.get(this.pc);
+    const sins = this.smpProgram.get(this.smpPc);
+    switch (`${method} ${path}`) {
+      case "GET /cpu/disassemble":
+        return { addr: this.hex(this.pc, 6), bytes: ins!.bytes, text: this.line(this.pc), ...(ins!.comment ? { comment: ins!.comment } : {}) };
+      case "GET /cpu/registers": return this.regs();
+      case "GET /smp/disassemble": return { addr: this.hex(this.smpPc, 4), bytes: sins!.bytes, text: this.smpLine(this.smpPc) };
+      case "GET /smp/registers": return this.smpRegs();
+      case "POST /step/into": case "POST /step/over": case "POST /step/out": case "POST /step/vblank": {
+        this.pc = ins!.next(this); this.frame += 1;
+        const event = this.breakNext ?? "CPUStep"; this.breakNext = null;
+        return this.breakResult(event);
+      }
+      case "POST /smp/step/into": case "POST /smp/step/over": {
+        this.smpPc = sins!.next(this);
+        return this.breakResult("SMPStep");
+      }
+    }
+    throw new Error(`the fake has no ${method} ${path}`);
+  };
+}
+
+// A routine at $00:8000 (which is ROM $C0:8000): two plain instructions, a branch, a call, a return.
+function machine() {
+  const at = (n: number) => () => n;
+  const p = new Map<number, Ins>([
+    [0x008000, { bytes: [0x78], text: "sei", next: at(0x008001), comment: "reset_entry" }],
+    [0x008001, { bytes: [0xA9, 0x01], text: "lda #$01", next: at(0x008003) }],
+    [0x008003, { bytes: [0xD0, 0x02], text: "bne $8007     [008007]", next: at(0x008007) }],
+    [0x008005, { bytes: [0xEA], text: "nop", next: at(0x008006) }],
+    [0x008006, { bytes: [0xEA], text: "nop", next: at(0x008007) }],
+    [0x008007, { bytes: [0x20, 0x00, 0x90], text: "jsr $9000     [009000]", next: at(0x009000) }],
+    [0x00800A, { bytes: [0xE8], text: "inx", next: at(0x00800B) }],
+    [0x00800B, { bytes: [0x60], text: "rts", next: at(0x00F000) }],
+    [0x009000, { bytes: [0x60], text: "rts", next: at(0x00800A) }],
+    [0x00F000, { bytes: [0xEA], text: "nop", next: at(0x00F001) }],
+  ]);
+  const s = new Map<number, Ins>([
+    [0x0200, { bytes: [0x20], text: "clrp", next: at(0x0201) }],
+    [0x0201, { bytes: [0x3F, 0x00, 0x03], text: "call  $0300", next: at(0x0300) }],
+    [0x0204, { bytes: [0x6F], text: "ret", next: at(0x0500) }],
+    [0x0300, { bytes: [0x6F], text: "ret", next: at(0x0204) }],
+  ]);
+  return new Fake(p, 0x008000, s, 0x0200);
+}
+
+function setup() {
+  const dir = mkdtempSync(join(tmpdir(), "steplog-"));
+  const path = join(dir, "build", "steps.jsonl");
+  const fake = machine();
+  const log = new StepLog(path, () => new Date("2026-12-10T12:00:00Z"));
+  const rec = new Recorder(fake.api, log);
+  const records = () => (existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(Boolean).map(l => JSON.parse(l)) : []);
+  return { dir, path, fake, log, rec, records };
+}
+
+// ---- addresses and opcodes ------------------------------------------------------------------
+
+test("an S-CPU address is canonical as the ROM or the work RAM it reaches", () => {
+  assert.equal(canonical(0x008000), 0xC08000);          // the $00-$3F mirror of the upper half
+  assert.equal(canonical(0x80FF00), 0xC0FF00);          // and the $80-$BF one
+  assert.equal(canonical(0x01E76D), 0xC1E76D);
+  assert.equal(canonical(0x400000), 0xC00000);          // $40-$7D mirrors the whole bank
+  assert.equal(canonical(0xC12345), 0xC12345);
+  assert.equal(canonical(0x7E8000), 0x7E8000);
+  assert.equal(canonical(0x7F1234), 0x7F1234);
+  assert.equal(canonical(0x000100), 0x7E0100);          // low RAM is $7E's first $2000 bytes
+  assert.equal(canonical(0x801FFF), 0x7E1FFF);
+  assert.equal(canonical(0x002100), 0x002100);          // a hardware register is itself
+});
+
+test("calls and returns are known by opcode on each CPU", () => {
+  for (const op of [0x20, 0x22, 0xFC]) assert.ok(isCall("cpu", op));
+  for (const op of [0x60, 0x6B, 0x40]) assert.ok(isReturn("cpu", op));
+  for (const op of [0x4C, 0x5C, 0x6C, 0x80, 0xD0, 0xEA]) assert.ok(!isCall("cpu", op) && !isReturn("cpu", op));
+  for (const op of [0x3F, 0x4F, 0x01, 0xF1]) assert.ok(isCall("smp", op));
+  for (const op of [0x6F, 0x7F]) assert.ok(isReturn("smp", op));
+  for (const op of [0x5F, 0x2F, 0xD0, 0x00]) assert.ok(!isCall("smp", op) && !isReturn("smp", op));
+});
+
+// ---- the log file ---------------------------------------------------------------------------
+
+test("the log is one JSON record a line, numbered in order, in a directory it makes", () => {
+  const { log, records } = setup();
+  log.append({ kind: "break" });
+  log.append({ kind: "step" });
+  const r = records();
+  assert.deepEqual(r.map(x => x.seq), [1, 2]);
+  assert.deepEqual(r.map(x => x.kind), ["break", "step"]);
+  assert.equal(r[0].time, "2026-12-10T12:00:00.000Z");
+  assert.equal(r[0].session, r[1].session);
+});
+
+test("a new server goes on numbering where the file stops", () => {
+  const { path, log, records } = setup();
+  log.append({ kind: "step" });
+  log.append({ kind: "step" });
+  const later = new StepLog(path, () => new Date("2026-12-11T09:00:00Z"));
+  later.append({ kind: "stop" });
+  const r = records();
+  assert.deepEqual(r.map(x => x.seq), [1, 2, 3]);
+  assert.notEqual(r[2].session, r[0].session);
+});
+
+test("a file whose last line is cut short still gives the next number", () => {
+  const { path, log } = setup();
+  log.append({ kind: "step" });
+  writeFileSync(path, readFileSync(path, "utf8") + '{"seq":2,"kind":"st', "utf8");
+  new StepLog(path).append({ kind: "stop" });
+  const lines = readFileSync(path, "utf8").split("\n").filter(Boolean);
+  assert.equal(lines.length, 3);                       // the cut line stays, on a line of its own
+  assert.equal(JSON.parse(lines[2]).seq, 2);
+});
+
+test("with no path nothing is written and nothing fails", () => {
+  const log = new StepLog(undefined);
+  assert.equal(log.append({ kind: "step" }), null);
+});
+
+// ---- records --------------------------------------------------------------------------------
+
+test("a single step says what executed, the registers before it, and where execution went", async () => {
+  const { rec, fake, records } = setup();
+  const answer = await rec.stepped("bsnes_step_into", "step", "cpu", "/step/into");
+  assert.equal(answer.opcodeAddr, "008001");
+  assert.deepEqual(fake.calls, ["GET /cpu/disassemble", "GET /cpu/registers", "POST /step/into"]);
+  const [r] = records();
+  assert.equal(r.kind, "step");
+  assert.equal(r.tool, "bsnes_step_into");
+  assert.equal(r.cpu, "cpu");
+  assert.equal(r.event, "CPUStep");
+  assert.equal(r.pc, "008000");
+  assert.equal(r.bytes, "78");
+  assert.match(r.line, /^008000 sei /);
+  assert.equal(r.regs.x, "0600");
+  assert.equal(r.regs.d, "0000");
+  assert.equal(r.regs.e, 0);
+  assert.equal(r.next, "008001");
+  assert.match(r.next_line, /^008001 lda/);
+  assert.equal(r.next_regs.pc, "008001");
+  assert.equal(r.frame_total, 1001);
+  assert.ok(!("movie" in r));
+});
+
+test("only a single step has the kind step", async () => {
+  const { rec, records } = setup();
+  await rec.stepped("bsnes_step_over", "step_over", "cpu", "/step/over");
+  await rec.stepped("bsnes_step_out", "step_out", "cpu", "/step/out");
+  await rec.stepped("bsnes_step_to_vblank", "run_to", "cpu", "/step/vblank", { until: "vblank" });
+  await rec.stepped("bsnes_step_into", "step", "cpu", "/step/into");
+  assert.deepEqual(records().map(r => r.kind), ["step_over", "step_out", "run_to", "step"]);
+  assert.equal(records()[2].until, "vblank");
+  assert.equal(records()[0].pc, "008000");
+});
+
+test("an SPC700 step is a record of the other CPU", async () => {
+  const { rec, records } = setup();
+  await rec.stepped("bsnes_smp_step_into", "step", "smp", "/smp/step/into");
+  const [r] = records();
+  assert.equal(r.cpu, "smp");
+  assert.equal(r.event, "SMPStep");
+  assert.equal(r.pc, "0200");
+  assert.equal(r.bytes, "20");
+  assert.equal(r.next, "0201");
+  assert.equal(r.regs.sp, "FF");
+});
+
+test("a step a breakpoint cut short keeps its kind and says what ended it", async () => {
+  const { rec, fake, records } = setup();
+  fake.breakNext = "BreakpointHit";
+  await rec.stepped("bsnes_step_into", "step", "cpu", "/step/into");
+  assert.equal(records()[0].kind, "step");
+  assert.equal(records()[0].event, "BreakpointHit");
+});
+
+test("a movie's stop names the movie and the frame within it; later records keep them", async () => {
+  const { rec, fake, records } = setup();
+  rec.logMovie("bsnes_play_movie", { ...fake.breakResult("BreakpointHit"), played: "/m/forging weapons.bsv", stopped: "breakpoint", startFrame: 400,
+                                     breakpoint: { source: "CPUBus", addr: "008000" } });
+  await rec.stepped("bsnes_step_into", "step", "cpu", "/step/into");
+  const [stop, step] = records();
+  assert.equal(stop.kind, "movie_stop");
+  assert.equal(stop.cpu, "cpu");
+  assert.equal(stop.next, "008000");
+  assert.equal(stop.movie, "/m/forging weapons.bsv");
+  assert.equal(stop.frame, 600);
+  assert.ok(!("pc" in stop));
+  assert.equal(step.movie, "/m/forging weapons.bsv");
+  assert.equal(step.frame, 601);
+});
+
+test("a movie that ends is a movie_end, and a reset forgets the movie", async () => {
+  const { rec, fake, records } = setup();
+  rec.logMovie("bsnes_play_movie", { ...fake.breakResult("None"), played: "/m/a.bsv", stopped: "completed", startFrame: 990 });
+  rec.forgetMovie();
+  await rec.stepped("bsnes_step_into", "step", "cpu", "/step/into");
+  const [end, step] = records();
+  assert.equal(end.kind, "movie_end");
+  assert.equal(end.frame, 10);
+  assert.ok(!("movie" in step));
+});
+
+test("a stop at an SPC700 breakpoint is the SPC700's record", () => {
+  const { rec, fake, records } = setup();
+  rec.logMovie("bsnes_play_movie", { ...fake.breakResult("BreakpointHit"), played: "/m/a.bsv", stopped: "breakpoint", startFrame: 0,
+                                     breakpoint: { source: "APURAM", addr: "0200" } });
+  const [r] = records();
+  assert.equal(r.cpu, "smp");
+  assert.equal(r.next, "0200");
+  assert.match(r.next_line, /clrp/);
+});
+
+test("a paused status after a run is logged once, and again only after the emulator ran", () => {
+  const { rec, fake, records } = setup();
+  rec.noteRunning();
+  rec.logStatus("bsnes_get_status", { paused: false, loaded: true, breakEvent: "None", cpu: null });
+  assert.equal(records().length, 0);
+  const paused = { ...fake.breakResult("BreakpointHit"), loaded: true, breakpoint: { source: "CPUBus", addr: "008000" } };
+  rec.logStatus("bsnes_get_status", paused);
+  rec.logStatus("bsnes_get_status", paused);
+  assert.equal(records().length, 1);
+  assert.equal(records()[0].kind, "stop");
+  assert.equal(records()[0].event, "BreakpointHit");
+  assert.equal(records()[0].next, "008000");
+  rec.noteRunning();
+  rec.logStatus("bsnes_get_status", paused);
+  assert.equal(records().length, 2);
+});
+
+test("a status that shows the place the last step left is not a second record", async () => {
+  const { rec, fake, records } = setup();
+  await rec.stepped("bsnes_step_into", "step", "cpu", "/step/into");
+  rec.logStatus("bsnes_get_status", { ...fake.breakResult("CPUStep"), loaded: true });
+  assert.equal(records().length, 1);
+});
+
+test("a break is the S-CPU's record", () => {
+  const { rec, fake, records } = setup();
+  rec.logBreak("bsnes_break", fake.breakResult("None"));
+  assert.deepEqual(records().map(r => [r.kind, r.cpu, r.next]), [["break", "cpu", "008000"]]);
+});
+
+// ---- the run --------------------------------------------------------------------------------
+
+test("a run steps one instruction at a time and stops before a call", async () => {
+  const { rec, records } = setup();
+  const run = await rec.stepRun("bsnes_step_run", { cpu: "cpu", count: 50 });
+  assert.equal(run.steps, 3);
+  assert.equal(run.stopped, "call");
+  assert.equal(run.lines.length, 3);
+  assert.match(run.lines[0], /^008000 sei .*; reset_entry -> 008001$/);
+  assert.match(run.lines[2], /bne .* -> 008007$/);
+  assert.match(run.next, /^008007 jsr/);
+  const r = records();
+  assert.deepEqual(r.map(x => x.kind), ["step", "step", "step"]);
+  assert.deepEqual(r.map(x => x.pc), ["008000", "008001", "008003"]);
+  assert.deepEqual(r.map(x => x.next), ["008001", "008003", "008007"]);
+  assert.ok(r.every(x => x.via === "run" && x.tool === "bsnes_step_run"));
+});
+
+test("a run stops at its count", async () => {
+  const { rec, records } = setup();
+  const run = await rec.stepRun("bsnes_step_run", { cpu: "cpu", count: 2 });
+  assert.equal(run.steps, 2);
+  assert.equal(run.stopped, "count");
+  assert.match(run.next, /^008003 bne/);
+  assert.equal(records().length, 2);
+});
+
+test("a run that steps over calls goes on, and the call is a step_over record", async () => {
+  const { rec, fake, records } = setup();
+  fake.program.get(0x008007)!.next = () => 0x00800A;     // stepped over, the call comes back
+  const run = await rec.stepRun("bsnes_step_run", { cpu: "cpu", count: 50, over_calls: true });
+  assert.equal(run.stopped, "return");
+  assert.equal(run.steps, 5);
+  assert.deepEqual(records().map(x => x.kind), ["step", "step", "step", "step_over", "step"]);
+  assert.match(run.next, /^00800b rts/);
+});
+
+test("a run on a return executes nothing", async () => {
+  const { rec, fake, records } = setup();
+  fake.pc = 0x00800B;
+  const run = await rec.stepRun("bsnes_step_run", { cpu: "cpu", count: 5 });
+  assert.equal(run.steps, 0);
+  assert.equal(run.stopped, "return");
+  assert.equal(records().length, 0);
+});
+
+test("a run stops at an instruction outside its range, which is compared by canonical address", async () => {
+  const { rec, records } = setup();
+  const run = await rec.stepRun("bsnes_step_run", { cpu: "cpu", count: 50, lo: "C08000", hi: "C08001" });
+  assert.equal(run.steps, 2);
+  assert.equal(run.stopped, "outside");
+  assert.match(run.next, /^008003/);
+  assert.equal(records().length, 2);
+});
+
+test("a run ends when a step is cut short by anything but its own step", async () => {
+  const { rec, fake } = setup();
+  fake.breakNext = "BreakpointHit";
+  const run = await rec.stepRun("bsnes_step_run", { cpu: "cpu", count: 50 });
+  assert.equal(run.steps, 1);
+  assert.equal(run.stopped, "BreakpointHit");
+});
+
+test("a run of the SPC700 stops before its call", async () => {
+  const { rec, records } = setup();
+  const run = await rec.stepRun("bsnes_step_run", { cpu: "smp", count: 50 });
+  assert.equal(run.steps, 1);
+  assert.equal(run.stopped, "call");
+  assert.deepEqual(records().map(x => [x.cpu, x.kind, x.pc, x.next]), [["smp", "step", "0200", "0201"]]);
+});

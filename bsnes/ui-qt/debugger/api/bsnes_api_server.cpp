@@ -265,6 +265,9 @@ json BsnesApiServer::buildBreakResult() {
         default:                                         breakEvent = "None";          break;
     }
 
+    char smpBuf[256];
+    SNES::smp.disassemble_opcode(smpBuf, SNES::smp.opcode_pc);
+
     json result = {
         {"paused",        true},
         {"breakEvent",    breakEvent},
@@ -273,7 +276,17 @@ json BsnesApiServer::buildBreakResult() {
         {"disasm",        std::string(buf)},
         {"cpu",           getCpuStateJson()},
         {"smp",           getSmpStateJson()},
+        {"smpOpcodeAddr", hexStr(SNES::smp.opcode_pc, 4)},
+        {"smpDisasm",     std::string(smpBuf)},
+        {"frame",         (unsigned long long)interface.framesTotal},
     };
+    // The breakpoint that fired, while it still exists: a one-shot is removed once this is built.
+    // Its source says which processor the stop belongs to.
+    if (SNES::debugger.break_event == SNES::Debugger::BreakEvent::BreakpointHit
+        && SNES::debugger.breakpoint_hit < SNES::debugger.breakpoint.size()) {
+        result["breakpoint"] = breakpointToJson((int)SNES::debugger.breakpoint_hit,
+            SNES::debugger.breakpoint[SNES::debugger.breakpoint_hit]);
+    }
     std::string cmt = commentForAddress(SNES::cpu.opcode_pc);
     if (!cmt.empty()) result["comment"] = cmt;
     return result;
@@ -465,12 +478,28 @@ void BsnesApiServer::setupRoutes() {
                 case SNES::Debugger::BreakEvent::SGBStep:       evtStr = "SGBStep";       break;
                 default:                                         evtStr = "None";          break;
             }
-            result = {
-                {"paused",     paused},
-                {"loaded",     (bool)SNES::cartridge.loaded()},
-                {"breakEvent", evtStr},
-                {"cpu",        paused ? getCpuStateJson() : json(nullptr)},
-            };
+            if (paused && SNES::cartridge.loaded()) {
+                // Paused: everything a break answer carries, so a stop seen by polling says
+                // where both CPUs are, not only the S-CPU's registers.
+                result = buildBreakResult();
+                result["loaded"] = true;
+                // The breakpoint is the one recorded when the break fired: a one-shot is gone
+                // by now, and the index would name whichever breakpoint took its place.
+                result.erase("breakpoint");
+                std::lock_guard<std::mutex> lock(_breakMutex);
+                if (result["breakEvent"] == "BreakpointHit"
+                    && _lastBreakResult.contains("breakpoint")
+                    && _lastBreakResult.value("opcodeAddr", "") == result.value("opcodeAddr", "")
+                    && _lastBreakResult.value("smpOpcodeAddr", "") == result.value("smpOpcodeAddr", ""))
+                    result["breakpoint"] = _lastBreakResult["breakpoint"];
+            } else {
+                result = {
+                    {"paused",     paused},
+                    {"loaded",     (bool)SNES::cartridge.loaded()},
+                    {"breakEvent", evtStr},
+                    {"cpu",        paused ? getCpuStateJson() : json(nullptr)},
+                };
+            }
         }, /*blocking=*/true);
         sendJson(res, result);
     });
@@ -763,9 +792,11 @@ void BsnesApiServer::setupRoutes() {
         // then start playback and drop into a normal full-speed run (what the UI does).
         { std::lock_guard<std::mutex> lock(_breakMutex); _breakOccurred = false; }
         bool started = false;
+        unsigned long long startFrame = 0;
         dispatch([&]() {
             movie.play(path.c_str());
             started = (movie.state == Movie::Playback);
+            startFrame = interface.framesTotal;
             if (started) {
                 application.debug    = false;   // leave debugger-pause: free-run the movie
                 application.debugrun = false;
@@ -824,24 +855,27 @@ void BsnesApiServer::setupRoutes() {
                 application.debug    = true;
                 application.debugrun = false;
             }, /*blocking=*/true);
-            sendJson(res, {
-                {"played",        path},
-                {"stopped",       "breakpoint"},
-                {"breakpointHit", breakResult["breakpointHit"]},
-                {"opcodeAddr",    breakResult["opcodeAddr"]},
-                {"disasm",        breakResult["disasm"]},
-                {"cpu",           breakResult["cpu"]},
-            });
+            // The whole break answer (where both CPUs are, the comment, the frame), and with
+            // it the frame the movie started on, so a stop can be placed in the movie.
+            breakResult["played"]     = path;
+            breakResult["stopped"]    = "breakpoint";
+            breakResult["startFrame"] = startFrame;
+            sendJson(res, breakResult);
             return;
         }
 
         // EOF: movie already stopped itself. Pause so the agent lands on a defined,
         // inspectable state instead of drifting forward on live input.
-        dispatch([]() {
+        json endResult;
+        dispatch([&]() {
             application.debug    = true;
             application.debugrun = false;
+            endResult = buildBreakResult();
         }, /*blocking=*/true);
-        sendJson(res, { {"played", path}, {"stopped", "completed"} });
+        endResult["played"]     = path;
+        endResult["stopped"]    = "completed";
+        endResult["startFrame"] = startFrame;
+        sendJson(res, endResult);
     });
 
     // ── GET /trace, POST /trace ──────────────────────────────────────────────
@@ -1695,7 +1729,15 @@ void BsnesApiServer::setupRoutes() {
                              "example": "C0/A3F2 LDA #$01" },
           "cpu":           { "$ref": "#/components/schemas/CpuState" },
           "smp":           { "$ref": "#/components/schemas/SmpState",
-                             "description": "SPC700 state at the break. opcodeAddr/disasm above always describe the CPU; for the SMP instruction at smp.registers.pc use GET /smp/disassemble." }
+                             "description": "SPC700 state at the break. opcodeAddr/disasm above always describe the CPU; smpOpcodeAddr/smpDisasm describe the SMP." },
+          "smpOpcodeAddr": { "type": "string", "example": "02E5",
+                             "description": "Address of the SPC700 instruction the SMP is at." },
+          "smpDisasm":     { "type": "string",
+                             "description": "Disassembly of that SPC700 instruction, with the SMP registers." },
+          "breakpoint":    { "$ref": "#/components/schemas/Breakpoint",
+                             "description": "The breakpoint that fired, when breakEvent is BreakpointHit. Its source tells an S-CPU stop (CPUBus) from an SPC700 stop (APURAM, DSP)." },
+          "frame":         { "type": "integer",
+                             "description": "Frames shown since bsnes started. A movie answer's startFrame is this count when the movie began, so frame - startFrame places a stop in the movie." }
         }
       },
 
@@ -1712,7 +1754,8 @@ void BsnesApiServer::setupRoutes() {
                             { "$ref": "#/components/schemas/CpuState" },
                             { "type": "null" }
                           ]}
-        }
+        },
+        "description": "While paused with a cartridge loaded, the answer also carries every BreakResult field (opcodeAddr, disasm, smp, smpOpcodeAddr, smpDisasm, frame, breakpointHit, comment)."
       },
 
       "DisassemblyLine": {
@@ -2107,7 +2150,8 @@ void BsnesApiServer::setupRoutes() {
                          "breakpointHit": { "type": "integer", "description": "Index of the breakpoint that fired (only when stopped='breakpoint')." },
                          "opcodeAddr":    { "type": "string", "description": "PC at the breakpoint (only when stopped='breakpoint')." },
                          "disasm":        { "type": "string", "description": "Disassembly at the breakpoint (only when stopped='breakpoint')." },
-                         "cpu":           { "type": "object", "description": "CPU registers/flags at the breakpoint (only when stopped='breakpoint')." }
+                         "cpu":           { "type": "object", "description": "CPU registers/flags where the emulator is paused." },
+                         "startFrame":    { "type": "integer", "description": "The frame count when the movie began. The answer also carries every BreakResult field, so frame - startFrame places the stop in the movie." }
                        }}
                    }}},
           "400": { "description": "Missing or invalid 'path', or malformed JSON body." },

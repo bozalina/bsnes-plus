@@ -14,7 +14,17 @@ void SMPDebugger::op_step() {
     debugger.step_type = Debugger::StepType::None;
     scheduler.exit(Scheduler::ExitReason::DebuggerEvent);
   } else {
-    debugger.breakpoint_test(Debugger::Breakpoint::Source::APURAM, Debugger::Breakpoint::Mode::Exec, regs.pc, 0x00);
+    // As on the S-CPU, an Exec breakpoint's data value is matched against "this conditional branch is
+    // about to be taken": 1 = taken, 0 = not taken or not one of the eight branches the flags decide
+    // (BPL BMI BVC BVS BCC BCS BNE BEQ). BBS, BBC, CBNE and DBNZ test memory and always give 0.
+    uint8 taken = 0;
+    uint8 opcode = memory::apuram[regs.pc];
+    if((opcode & 0x1f) == 0x10) {
+      bool flag = (opcode >> 6) == 0 ? regs.p.n : (opcode >> 6) == 1 ? regs.p.v
+                : (opcode >> 6) == 2 ? regs.p.c : regs.p.z;
+      taken = flag == (bool)(opcode & 0x20);
+    }
+    debugger.breakpoint_test(Debugger::Breakpoint::Source::APURAM, Debugger::Breakpoint::Mode::Exec, regs.pc, taken);
   }
   if(step_event) step_event();
 

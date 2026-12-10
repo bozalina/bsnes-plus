@@ -17,6 +17,7 @@ public:
   bool saveScreenshot;
   bool framesUpdated;
   unsigned framesExecuted;
+  unsigned long long framesTotal;   // frames shown since bsnes started; the debug API reports it at a stop
   QImage lastFrame;   // most recent rendered frame, kept for paused screen dumps
 };
 

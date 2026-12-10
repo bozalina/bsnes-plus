@@ -2,6 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { spawn } from "child_process";
+import { StepLog, Recorder } from "./steplog.js";
 
 const BASE_URL = process.env.BSNES_API_URL ?? "http://127.0.0.1:5744";
 
@@ -39,6 +40,11 @@ const server = new McpServer({
   name: "bsnes-mcp",
   version: "1.0.0",
 });
+
+// Every answer that says where a CPU is goes to the step log (BSNES_STEP_LOG; see steplog.ts). With
+// the variable unset nothing is logged.
+const recorder = new Recorder(api, new StepLog(process.env.BSNES_STEP_LOG));
+const shown = (answer: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(answer, null, 2) }] });
 
 async function isBsnesRunning(): Promise<boolean> {
   try {
@@ -95,9 +101,11 @@ server.tool(
   "Get current emulator state: whether it is paused or running, what caused " +
   "the last break, and CPU registers if paused. Safe to call at any time.",
   {},
-  async () => ({
-    content: [{ type: "text", text: JSON.stringify(await api("GET", "/status"), null, 2) }]
-  })
+  async () => {
+    const answer = await api("GET", "/status");
+    recorder.logStatus("bsnes_get_status", answer);
+    return shown(answer);
+  }
 );
 
 server.tool(
@@ -109,9 +117,11 @@ server.tool(
   "$00-$3F/$80-$BF gameplay mirrors too) -- a live drift-check against actual " +
   "behaviour.",
   {},
-  async () => ({
-    content: [{ type: "text", text: JSON.stringify(await api("POST", "/break"), null, 2) }]
-  })
+  async () => {
+    const answer = await api("POST", "/break");
+    recorder.logBreak("bsnes_break", answer);
+    return shown(answer);
+  }
 );
 
 server.tool(
@@ -126,9 +136,10 @@ server.tool(
   "emulator pauses at the end of that frame (breakEvent None), so a pause with no " +
   "breakpoint hit after a movie resume can mean the movie ended.",
   {},
-  async () => ({
-    content: [{ type: "text", text: JSON.stringify(await api("POST", "/resume"), null, 2) }]
-  })
+  async () => {
+    recorder.noteRunning();
+    return shown(await api("POST", "/resume"));
+  }
 );
 
 server.tool(
@@ -136,9 +147,10 @@ server.tool(
   "Exit debug mode and run the emulator at full speed with no breakpoints " +
   "active. Use when analysis is complete.",
   {},
-  async () => ({
-    content: [{ type: "text", text: JSON.stringify(await api("POST", "/run"), null, 2) }]
-  })
+  async () => {
+    recorder.noteRunning();
+    return shown(await api("POST", "/run"));
+  }
 );
 
 // Stepping
@@ -151,9 +163,7 @@ server.tool(
   "`comment` (the loaded symbol file's first-line comment for the function) -- a live drift-check on the " +
   "callee's contract.",
   {},
-  async () => ({
-    content: [{ type: "text", text: JSON.stringify(await api("POST", "/step/into"), null, 2) }]
-  })
+  async () => shown(await recorder.stepped("bsnes_step_into", "step", "cpu", "/step/into"))
 );
 
 server.tool(
@@ -163,9 +173,7 @@ server.tool(
   "labeled entry, the response also carries a `comment` (the loaded symbol " +
   "file's first-line comment for the function) -- a live drift-check.",
   {},
-  async () => ({
-    content: [{ type: "text", text: JSON.stringify(await api("POST", "/step/over"), null, 2) }]
-  })
+  async () => shown(await recorder.stepped("bsnes_step_over", "step_over", "cpu", "/step/over"))
 );
 
 server.tool(
@@ -175,9 +183,41 @@ server.tool(
   "entry, the response also carries a `comment` (the loaded symbol file's " +
   "first-line comment for the function) -- a live drift-check.",
   {},
-  async () => ({
-    content: [{ type: "text", text: JSON.stringify(await api("POST", "/step/out"), null, 2) }]
-  })
+  async () => shown(await recorder.stepped("bsnes_step_out", "step_out", "cpu", "/step/out"))
+);
+
+server.tool(
+  "bsnes_step_run",
+  "Single-step a run of instructions in one call and return one line for each: the instruction as " +
+  "bsnes disassembles it (with the registers before it executed), a '; name' where the address has a " +
+  "comment in the loaded symbols, and '-> ADDR' for where execution went. Before each instruction the " +
+  "run stops if that instruction is a return (RTS/RTL/RTI; RET/RETI), is a call (JSR/JSL; " +
+  "CALL/PCALL/TCALL) unless over_calls is set, or lies outside lo..hi when a range is given; it also " +
+  "stops after `count` instructions, and when a step ends with anything but its own step event (a " +
+  "read or write breakpoint, say). The answer's last lines say why it stopped and show the " +
+  "instruction it stopped on, which has NOT executed: step into a call with bsnes_step_into, over it " +
+  "with bsnes_step_over, and through a return with bsnes_step_into. A run started on a call or a " +
+  "return therefore executes nothing. Each instruction the run executes is logged as a single step, " +
+  "exactly as bsnes_step_into logs it; with over_calls a call is logged as a step over. Requires the " +
+  "emulator to be paused. cpu='smp' steps the SPC700 while the S-CPU runs freely.",
+  {
+    count: z.number().int().min(1).max(500).default(64)
+      .describe("The most instructions to execute (default 64, max 500)"),
+    cpu: z.enum(["cpu", "smp"]).default("cpu")
+      .describe("Which processor to step: cpu = the S-CPU (default), smp = the SPC700"),
+    lo: z.string().optional()
+      .describe("First address of the range to stay inside, in hex, e.g. 'C08000' (or a 16-bit SPC700 address). S-CPU addresses are compared after mirrors are resolved, so 'C08000' also covers $00:8000"),
+    hi: z.string().optional()
+      .describe("Last address of the range, in hex, inclusive"),
+    over_calls: z.boolean().default(false)
+      .describe("Step over calls and go on, instead of stopping before one (default false)"),
+  },
+  async ({ count, cpu, lo, hi, over_calls }) => {
+    const run = await recorder.stepRun("bsnes_step_run", { cpu, count, lo, hi, over_calls });
+    const text = [...run.lines, `stopped: ${run.stopped} after ${run.steps} instruction${run.steps === 1 ? "" : "s"}`,
+                  `next: ${run.next}`].join("\n");
+    return { content: [{ type: "text" as const, text }] };
+  }
 );
 
 server.tool(
@@ -185,9 +225,7 @@ server.tool(
   "Run until the start of the next VBlank period and return CPU state. " +
   "Useful for analysing frame-boundary code. Blocks up to 30 seconds.",
   {},
-  async () => ({
-    content: [{ type: "text", text: JSON.stringify(await api("POST", "/step/vblank"), null, 2) }]
-  })
+  async () => shown(await recorder.stepped("bsnes_step_to_vblank", "run_to", "cpu", "/step/vblank", { until: "vblank" }))
 );
 
 server.tool(
@@ -195,9 +233,7 @@ server.tool(
   "Run until the start of the next HBlank period and return CPU state. " +
   "Blocks up to 30 seconds.",
   {},
-  async () => ({
-    content: [{ type: "text", text: JSON.stringify(await api("POST", "/step/hblank"), null, 2) }]
-  })
+  async () => shown(await recorder.stepped("bsnes_step_to_hblank", "run_to", "cpu", "/step/hblank", { until: "hblank" }))
 );
 
 server.tool(
@@ -205,9 +241,7 @@ server.tool(
   "Run until the next NMI interrupt fires and return CPU state. " +
   "Blocks up to 30 seconds.",
   {},
-  async () => ({
-    content: [{ type: "text", text: JSON.stringify(await api("POST", "/step/nmi"), null, 2) }]
-  })
+  async () => shown(await recorder.stepped("bsnes_step_to_nmi", "run_to", "cpu", "/step/nmi", { until: "nmi" }))
 );
 
 server.tool(
@@ -215,9 +249,7 @@ server.tool(
   "Run until the next IRQ interrupt fires and return CPU state. " +
   "Blocks up to 30 seconds.",
   {},
-  async () => ({
-    content: [{ type: "text", text: JSON.stringify(await api("POST", "/step/irq"), null, 2) }]
-  })
+  async () => shown(await recorder.stepped("bsnes_step_to_irq", "run_to", "cpu", "/step/irq", { until: "irq" }))
 );
 
 // System control
@@ -228,9 +260,10 @@ server.tool(
   "reset — call bsnes_break afterward to pause at the reset vector. " +
   "Requires a loaded cartridge with power on.",
   {},
-  async () => ({
-    content: [{ type: "text", text: JSON.stringify(await api("POST", "/reset"), null, 2) }]
-  })
+  async () => {
+    recorder.forgetMovie();
+    return shown(await api("POST", "/reset"));
+  }
 );
 
 server.tool(
@@ -239,9 +272,10 @@ server.tool(
   "Useful after the ROM file has been modified externally (e.g. after a new " +
   "assembly build).",
   {},
-  async () => ({
-    content: [{ type: "text", text: JSON.stringify(await api("POST", "/reload"), null, 2) }]
-  })
+  async () => {
+    recorder.forgetMovie();
+    return shown(await api("POST", "/reload"));
+  }
 );
 
 server.tool(
@@ -249,9 +283,10 @@ server.tool(
   "Hard reset the SNES (power off then power on). Clears all CPU and PPU " +
   "state. More thorough than bsnes_reset.",
   {},
-  async () => ({
-    content: [{ type: "text", text: JSON.stringify(await api("POST", "/power-cycle"), null, 2) }]
-  })
+  async () => {
+    recorder.forgetMovie();
+    return shown(await api("POST", "/power-cycle"));
+  }
 );
 
 server.tool(
@@ -263,12 +298,10 @@ server.tool(
     path: z.string()
       .describe("Absolute filesystem path to the ROM file, e.g. '/home/user/roms/som.sfc'"),
   },
-  async ({ path }) => ({
-    content: [{
-      type: "text",
-      text: JSON.stringify(await api("POST", "/cartridge/load", { path }), null, 2)
-    }]
-  })
+  async ({ path }) => {
+    recorder.forgetMovie();
+    return shown(await api("POST", "/cartridge/load", { path }));
+  }
 );
 
 server.tool(
@@ -283,12 +316,10 @@ server.tool(
     slot: z.number().int().min(1)
       .describe("Quick-save slot number, matching the '-N.bst' filename suffix (slot 1 = <rom>-1.bst)."),
   },
-  async ({ slot }) => ({
-    content: [{
-      type: "text",
-      text: JSON.stringify(await api("POST", "/state/load", { slot }), null, 2)
-    }]
-  })
+  async ({ slot }) => {
+    recorder.forgetMovie();
+    return shown(await api("POST", "/state/load", { slot }));
+  }
 );
 
 server.tool(
@@ -303,12 +334,10 @@ server.tool(
     path: z.string()
       .describe("Absolute filesystem path to a .bst save-state file, e.g. '/home/user/som-ending.bst'"),
   },
-  async ({ path }) => ({
-    content: [{
-      type: "text",
-      text: JSON.stringify(await api("POST", "/state/load-file", { path }), null, 2)
-    }]
-  })
+  async ({ path }) => {
+    recorder.forgetMovie();
+    return shown(await api("POST", "/state/load-file", { path }));
+  }
 );
 
 server.tool(
@@ -330,12 +359,12 @@ server.tool(
     path: z.string()
       .describe("Absolute filesystem path to a .bsv movie recorded on the loaded cartridge, e.g. '/home/user/som-20260804-101500.bsv'"),
   },
-  async ({ path }) => ({
-    content: [{
-      type: "text",
-      text: JSON.stringify(await api("POST", "/movie/play", { path }), null, 2)
-    }]
-  })
+  async ({ path }) => {
+    recorder.forgetMovie();
+    const answer = await api("POST", "/movie/play", { path });
+    recorder.logMovie("bsnes_play_movie", answer);
+    return shown(answer);
+  }
 );
 
 // Trace log
@@ -406,15 +435,10 @@ server.tool(
     flags: z.record(z.boolean()).optional()
       .describe("Flag values as booleans: e, n, v, m, x, d, i, z, c"),
   },
-  async ({ registers, flags }) => ({
-    content: [{
-      type: "text",
-      text: JSON.stringify(
-        await api("PUT", "/cpu/registers", { ...registers, flags }),
-        null, 2
-      )
-    }]
-  })
+  async ({ registers, flags }) => {
+    recorder.noteRunning();
+    return shown(await api("PUT", "/cpu/registers", { ...registers, flags }));
+  }
 );
 
 server.tool(
@@ -466,15 +490,10 @@ server.tool(
     flags: z.record(z.boolean()).optional()
       .describe("PSW flag values as booleans: n, v, p, b, h, i, z, c"),
   },
-  async ({ registers, flags }) => ({
-    content: [{
-      type: "text",
-      text: JSON.stringify(
-        await api("PUT", "/smp/registers", { ...registers, flags }),
-        null, 2
-      )
-    }]
-  })
+  async ({ registers, flags }) => {
+    recorder.noteRunning();
+    return shown(await api("PUT", "/smp/registers", { ...registers, flags }));
+  }
 );
 
 server.tool(
@@ -498,9 +517,7 @@ server.tool(
   "65C816 runs freely in the meantime. Enters subroutines (CALL/PCALL/TCALL). " +
   "Blocks until the step completes.",
   {},
-  async () => ({
-    content: [{ type: "text", text: JSON.stringify(await api("POST", "/smp/step/into"), null, 2) }]
-  })
+  async () => shown(await recorder.stepped("bsnes_smp_step_into", "step", "smp", "/smp/step/into"))
 );
 
 server.tool(
@@ -508,9 +525,7 @@ server.tool(
   "Execute one SPC700 instruction, stepping over subroutine calls " +
   "(CALL/PCALL/TCALL) without entering them. Blocks until the step completes.",
   {},
-  async () => ({
-    content: [{ type: "text", text: JSON.stringify(await api("POST", "/smp/step/over"), null, 2) }]
-  })
+  async () => shown(await recorder.stepped("bsnes_smp_step_over", "step_over", "smp", "/smp/step/over"))
 );
 
 server.tool(
@@ -518,9 +533,7 @@ server.tool(
   "Run the SPC700 until the current subroutine returns (RET) and return the " +
   "resulting state. Blocks until complete.",
   {},
-  async () => ({
-    content: [{ type: "text", text: JSON.stringify(await api("POST", "/smp/step/out"), null, 2) }]
-  })
+  async () => shown(await recorder.stepped("bsnes_smp_step_out", "step_out", "smp", "/smp/step/out"))
 );
 
 server.tool(
@@ -674,7 +687,7 @@ server.tool(
   "it armed, so it can fire later or stop a later step_over inside that routine — " +
   "delete it with bsnes_delete_breakpoint after stepping across it.",
   {
-    addr: z.string().describe("SNES address in hex, e.g. 'C0A3F2' (or a 16-bit SPC700 address for APURAM/DSP). A list -- addresses separated by commas or spaces, each optionally 'ADDR=N' to give that entry its own data value -- adds one breakpoint per entry with the other fields shared and returns {added: N}. For an Exec breakpoint on a conditional branch the data value selects a direction: 1 = fire only when the branch is about to be taken, 0 = only when it is not"),
+    addr: z.string().describe("SNES address in hex, e.g. 'C0A3F2' (or a 16-bit SPC700 address for APURAM/DSP). A list -- addresses separated by commas or spaces, each optionally 'ADDR=N' to give that entry its own data value -- adds one breakpoint per entry with the other fields shared and returns {added: N}. For an Exec breakpoint on a conditional branch the data value selects a direction: 1 = fire only when the branch is about to be taken, 0 = only when it is not. This holds on the S-CPU (CPUBus) and on the SPC700 (APURAM) for the eight branches the flags decide (BPL BMI BVC BVS BCC BCS BNE BEQ); the SPC700's BBS, BBC, CBNE and DBNZ test memory and always count as not taken"),
     mode: z.array(z.enum(["Exec", "Read", "Write"])).min(1)
       .describe("When to trigger: Exec, Read, and/or Write"),
     source: z.enum(["CPUBus", "APURAM", "DSP", "VRAM", "OAM", "CGRAM"]).default("CPUBus")

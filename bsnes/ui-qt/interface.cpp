@@ -57,6 +57,7 @@ void Interface::video_refresh(const uint16_t *data, unsigned width, unsigned hei
   }
 
   state.frame();
+  framesTotal++;
 
   //frame counter
   static signed frameCount = 0;
@@ -132,4 +133,5 @@ void Interface::captureSPC() {
 
 Interface::Interface() {
   saveScreenshot = false;
+  framesTotal = 0;
 }

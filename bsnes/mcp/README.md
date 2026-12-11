@@ -73,12 +73,14 @@ Or to run without building first:
 
 ## The step log
 
-With `BSNES_STEP_LOG` set in the server's environment to a file path, the server appends a JSON
-record to that file for every answer that says where a CPU is: each single step, step over, step
+With `BSNES_STEP_LOG_DIR` set in the server's environment to a directory, each server run writes a
+file of its own there, named for the time the run started (UTC, `YYYYMMDD-HHMMSS.jsonl`). With
+`BSNES_STEP_LOG` set instead to a file path, every run appends to that one file. Either way the
+server appends a JSON record for every answer that says where a CPU is: each single step, step over, step
 out, run to a blank or an interrupt, break, paused status, movie stop and movie end, for the S-CPU
 and the SPC700. A record says which kind it was, the instruction the command started on with the
 registers before it executed, where that CPU is afterwards, and the movie and the frame within it
 when a movie has been played. Only a single step has the kind `step`, and `seq` gives the order of
-records across server runs. The fields are listed at the top of `src/steplog.ts`.
+the records in a file. The fields are listed at the top of `src/steplog.ts`.
 
 Tests: `node_modules/.bin/tsx --test test/*.test.ts`.

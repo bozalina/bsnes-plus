@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, existsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { canonical, isCall, isReturn, StepLog, Recorder } from "../src/steplog.js";
+import { canonical, isCall, isReturn, StepLog, Recorder, sessionLogPath } from "../src/steplog.js";
 
 // ---- a made-up machine ---------------------------------------------------------------------
 
@@ -160,6 +160,25 @@ test("a file whose last line is cut short still gives the next number", () => {
   const lines = readFileSync(path, "utf8").split("\n").filter(Boolean);
   assert.equal(lines.length, 3);                       // the cut line stays, on a line of its own
   assert.equal(JSON.parse(lines[2]).seq, 2);
+});
+
+test("in a directory of logs each server run writes a file of its own, named for when it started", () => {
+  const dir = join(mkdtempSync(join(tmpdir(), "steplog-")), "data", "steps");
+  const read = (name: string) => readFileSync(join(dir, name), "utf8").split("\n").filter(Boolean).map(l => JSON.parse(l));
+  assert.equal(sessionLogPath(dir, new Date("2026-12-10T19:03:58.768Z")), join(dir, "20261210-190358.jsonl"));
+  const first = StepLog.inDirectory(dir, () => new Date("2026-12-10T19:03:58.768Z"));
+  first.append({ kind: "step" });
+  first.append({ kind: "step" });
+  const second = StepLog.inDirectory(dir, () => new Date("2026-12-11T09:00:00Z"));
+  second.append({ kind: "stop" });
+  assert.deepEqual(read("20261210-190358.jsonl").map(x => x.seq), [1, 2]);
+  assert.deepEqual(read("20261211-090000.jsonl").map(x => [x.seq, x.session]), [[1, "2026-12-11T09:00:00.000Z"]]);
+});
+
+test("a server run that logs nothing leaves no file in the directory", () => {
+  const dir = join(mkdtempSync(join(tmpdir(), "steplog-")), "data", "steps");
+  StepLog.inDirectory(dir, () => new Date("2026-12-10T19:03:58Z"));
+  assert.ok(!existsSync(dir));
 });
 
 test("with no path nothing is written and nothing fails", () => {

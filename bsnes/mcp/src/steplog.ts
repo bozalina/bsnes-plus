@@ -1,13 +1,15 @@
 // The step log: a record, appended to a file, for every answer of the debug API that says where a CPU
 // is. A session that walks code by hand fills the log by stepping; nothing is typed into it.
 //
-// The file is JSON Lines, one record a line, at the path in the BSNES_STEP_LOG environment variable.
-// With the variable unset nothing is logged and every tool works as before.
+// The file is JSON Lines, one record a line. BSNES_STEP_LOG_DIR in the environment names a directory
+// of logs: each server run writes a file of its own there, named for the time the run started
+// (UTC), YYYYMMDD-HHMMSS.jsonl. Without it, BSNES_STEP_LOG names one file that every run appends to.
+// With neither set nothing is logged and every tool works as before.
 //
 // A record:
 //
-//   seq         the record's number in the file, counting from 1. A new server goes on from the last
-//               record in the file, so the order of records is their seq.
+//   seq         the record's number in the file, counting from 1. A server that appends to a file
+//               goes on from its last record, so the order of records in a file is their seq.
 //   time        when it was written (UTC, ISO 8601)
 //   session     when the server that wrote it started: one value per server run
 //   tool        the MCP tool whose answer this is
@@ -40,7 +42,7 @@
 // Addresses are as the emulator gives them: an S-CPU address may be a mirror ($00:8000 for $C0:8000).
 // canonical() below maps one to the address a listing uses.
 import { appendFileSync, existsSync, mkdirSync, openSync, readSync, closeSync, fstatSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 
 export type Cpu = "cpu" | "smp";
 export type Api = (method: "GET" | "POST" | "PUT" | "DELETE", path: string, body?: unknown) => Promise<any>;
@@ -69,14 +71,27 @@ export function isReturn(cpu: Cpu, opcode: number): boolean {
 
 const hexBytes = (bytes: number[]) => bytes.map(b => b.toString(16).toUpperCase().padStart(2, "0")).join("");
 
+/** The file, in a directory of logs, of the server run that started at `start`. */
+export function sessionLogPath(dir: string, start: Date): string {
+  const [date, time] = start.toISOString().split("T");              // 2026-12-10, 19:03:58.768Z
+  return join(dir, `${date.replace(/-/g, "")}-${time.slice(0, 8).replace(/:/g, "")}.jsonl`);
+}
+
 /** The log file. append() never throws: a tool's answer does not depend on the log. */
 export class StepLog {
   private seq = 0;
   private readonly session: string;
   private needsNewline = false;
 
-  constructor(private readonly path: string | undefined, private readonly now: () => Date = () => new Date()) {
-    this.session = this.now().toISOString();
+  /** The log of this server run in a directory of logs. */
+  static inDirectory(dir: string, now: () => Date = () => new Date()): StepLog {
+    const start = now();
+    return new StepLog(sessionLogPath(dir, start), now, start);
+  }
+
+  constructor(private readonly path: string | undefined, private readonly now: () => Date = () => new Date(),
+              start?: Date) {
+    this.session = (start ?? this.now()).toISOString();
     if (!path) return;
     try {
       if (existsSync(path)) this.readTail(path);

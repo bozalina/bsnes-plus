@@ -41,9 +41,13 @@ const server = new McpServer({
   version: "1.0.0",
 });
 
-// Every answer that says where a CPU is goes to the step log (BSNES_STEP_LOG; see steplog.ts). With
-// the variable unset nothing is logged.
-const recorder = new Recorder(api, new StepLog(process.env.BSNES_STEP_LOG));
+// Every answer that says where a CPU is goes to the step log: this run's own file in
+// BSNES_STEP_LOG_DIR, or else the one file BSNES_STEP_LOG names (see steplog.ts). With neither set
+// nothing is logged.
+const stepLog = process.env.BSNES_STEP_LOG_DIR
+  ? StepLog.inDirectory(process.env.BSNES_STEP_LOG_DIR)
+  : new StepLog(process.env.BSNES_STEP_LOG);
+const recorder = new Recorder(api, stepLog);
 const shown = (answer: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(answer, null, 2) }] });
 
 async function isBsnesRunning(): Promise<boolean> {

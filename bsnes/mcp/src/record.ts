@@ -17,9 +17,16 @@
 // lasts longer than the wait it is given, and a client's timeout cannot cut a recording.
 // A recording whose NAME.json says ok is skipped, so a pass that was cut short resumes.
 //
+// The pass can drive several emulators at once: it is given one debug API for each, and each
+// takes the next recording nobody has taken until none is left. A recording is played by one
+// emulator, from that emulator's own cleared maps, so its files are the same whichever plays it.
+//
 // A recording fails, and the pass goes on to the next, when bsnes refuses it, when something
 // stops the emulator before its end (its map would be of part of it), or when no frame passes
 // for the stall time.
+//
+// index.ts imports this file anew each time a pass starts, so a change here takes effect at
+// the next pass with the server still running.
 import { mkdirSync, readFileSync, writeFileSync, existsSync, unlinkSync, statSync } from "node:fs";
 import { gzipSync } from "node:zlib";
 import { basename, join } from "node:path";
@@ -40,20 +47,21 @@ export interface PassOptions {
 export interface PassState {
   running: boolean;
   stopped: boolean;        // ended by stop(), with recordings left
+  emulators: number;
   total: number;
   done: number;            // played to the end in this pass
   skipped: number;         // already played by an earlier pass
   failed: { movie: string; error: string }[];
-  current: string | null;
-  frames: number;          // how far the current recording is
+  playing: { movie: string; frames: number }[];     // the recordings in hand, and how far each is
   framesPlayed: number;    // the frames of every recording this pass finished
   seconds: number;         // how long the pass has run
-  error?: string;          // what ended the pass itself, if anything did
+  error?: string;          // what ended the pass itself, or one emulator's part in it
 }
 
 export interface Deps { sleep: (ms: number) => Promise<void>; now: () => number }
 
 const POLL_MS = 250;
+const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /** The name a recording's files carry: its file name without the folder or `.bsv`. */
 export function outputName(moviePath: string): string {
@@ -62,15 +70,20 @@ export function outputName(moviePath: string): string {
 
 export class Pass {
   state: PassState;
+  /** Called once when the pass has ended, whatever ended it. */
+  onEnd: (() => void | Promise<void>) | null = null;
+  private apis: Api[];
+  private next = 0;                     // the first recording no emulator has taken
   private stopping = false;
   private finished: Promise<void> | null = null;
   private startedAt = 0;
   private deps: Deps;
 
-  constructor(private api: Api, private options: PassOptions, deps?: Deps) {
+  constructor(api: Api | Api[], private options: PassOptions, deps?: Deps) {
+    this.apis = Array.isArray(api) ? api : [api];
     this.deps = deps ?? { sleep: ms => new Promise(r => setTimeout(r, ms)), now: () => Date.now() };
-    this.state = { running: false, stopped: false, total: options.movies.length, done: 0, skipped: 0, failed: [],
-                   current: null, frames: 0, framesPlayed: 0, seconds: 0 };
+    this.state = { running: false, stopped: false, emulators: this.apis.length, total: options.movies.length, done: 0,
+                   skipped: 0, failed: [], playing: [], framesPlayed: 0, seconds: 0 };
   }
 
   /** Starts the pass and returns at once. */
@@ -78,7 +91,7 @@ export class Pass {
     if (!this.finished) this.finished = this.run();
   }
 
-  /** Ends the pass after the recording in hand is stopped. */
+  /** Ends the pass: the recordings in hand are stopped and not kept. */
   stop(): void { this.stopping = true; }
 
   /** The state when the pass ends, or after `seconds` if it is still running then. */
@@ -94,53 +107,69 @@ export class Pass {
 
   snapshot(): PassState {
     if (this.state.running) this.state.seconds = Math.round((this.deps.now() - this.startedAt) / 1000);
-    return { ...this.state, failed: [...this.state.failed] };
+    return { ...this.state, failed: [...this.state.failed], playing: this.state.playing.map(p => ({ ...p })) };
   }
 
   async run(): Promise<void> {
-    const { api, options, state } = this;
+    const { options, state } = this;
     this.startedAt = this.deps.now();
     state.running = true;
-    mkdirSync(options.outDir, { recursive: true });
+    try {
+      mkdirSync(options.outDir, { recursive: true });
+      await Promise.all(this.apis.map(api => this.drive(api)));
+      if (this.stopping && this.next < options.movies.length) state.stopped = true;
+    } catch (e) {
+      state.error ??= message(e);
+    } finally {
+      state.seconds = Math.round((this.deps.now() - this.startedAt) / 1000);
+      state.playing = [];
+      state.running = false;
+      try { this.writeState(); } catch (e) { state.error ??= message(e); }
+      try { await this.onEnd?.(); } catch (e) { state.error ??= message(e); }
+    }
+  }
+
+  /** One emulator's part: set it up, play recordings until none is left, put it back. */
+  private async drive(api: Api): Promise<void> {
+    const { options, state } = this;
     try {
       await api("DELETE", "/breakpoints");
       await api("DELETE", "/logpoints");
       for (const point of options.points) await api("POST", "/logpoints", point);
       if (options.fast) await api("PUT", "/sync", { video: false, audio: false });
-      for (const movie of options.movies) {
-        if (this.stopping) { state.stopped = true; break; }
+      while (!this.stopping && this.next < options.movies.length) {
+        const movie = options.movies[this.next++];
         const name = outputName(movie);
         const record = join(options.outDir, `${name}.json`);
         if (!options.redo && this.playedBefore(record)) { state.skipped += 1; continue; }
-        state.current = basename(movie);
-        state.frames = 0;
+        const playing = { movie: basename(movie), frames: 0 };
+        state.playing.push(playing);
         const began = this.deps.now();
         try {
-          const result = await this.playOne(movie, name);
+          const result = await this.playOne(api, movie, name, playing);
           if (result === null) { state.stopped = true; break; }
           writeFileSync(record, JSON.stringify({ movie: basename(movie), path: movie, ok: true, ...result,
                                                  seconds: Math.round((this.deps.now() - began) / 1000) }) + "\n");
           state.done += 1;
           state.framesPlayed += result.frames;
         } catch (e) {
-          const error = e instanceof Error ? e.message : String(e);
-          state.failed.push({ movie: basename(movie), error });
-          writeFileSync(record, JSON.stringify({ movie: basename(movie), path: movie, ok: false, error }) + "\n");
+          state.failed.push({ movie: basename(movie), error: message(e) });
+          writeFileSync(record, JSON.stringify({ movie: basename(movie), path: movie, ok: false, error: message(e) }) + "\n");
+          // an emulator that no longer answers must not take the rest of the recordings down with it
+          await api("GET", "/movie");
+        } finally {
+          state.playing.splice(state.playing.indexOf(playing), 1);
         }
         this.writeState();
       }
     } catch (e) {
-      state.error = e instanceof Error ? e.message : String(e);
+      state.error ??= message(e);       // this emulator is out; the others go on
     } finally {
-      // put bsnes back as it was found, whatever ended the pass
+      // put the emulator back as it was found, whatever ended its part
       for (const [method, path, body] of [["POST", "/usage/sticky", { on: false }], ["DELETE", "/logpoints", undefined],
                                           ...(options.fast ? [["PUT", "/sync", {}]] : [])] as [any, string, unknown][]) {
-        try { await api(method, path, body); } catch (e) { state.error ??= e instanceof Error ? e.message : String(e); }
+        try { await api(method, path, body); } catch (e) { state.error ??= message(e); }
       }
-      state.seconds = Math.round((this.deps.now() - this.startedAt) / 1000);
-      state.current = null;
-      state.running = false;
-      this.writeState();
     }
   }
 
@@ -154,8 +183,8 @@ export class Pass {
   }
 
   /** Plays one recording to its end and writes its map. Null when the pass was told to stop. */
-  private async playOne(movie: string, name: string) {
-    const { api, options, state } = this;
+  private async playOne(api: Api, movie: string, name: string, playing: { frames: number }) {
+    const { options } = this;
     await api("POST", "/usage/clear", { sticky: true });
     await api("DELETE", "/log");
     const started = await api("POST", "/movie/play", { path: movie, wait: false });
@@ -164,7 +193,7 @@ export class Pass {
     for (;;) {
       await this.deps.sleep(POLL_MS);
       at = await api("GET", "/movie");
-      state.frames = at.frames;
+      playing.frames = at.frames;
       if (!at.playing) break;
       if (this.stopping) { await api("POST", "/movie/stop"); return null; }
       if (at.paused) {

@@ -282,7 +282,9 @@ Debugger::Debugger() {
   usageTimer->start(60000);
 
   bsnesApiServer = new BsnesApiServer();
-  bsnesApiServer->start(5744);
+  // BSNES_API_PORT gives a bsnes that runs beside the first one a port of its own.
+  int apiPort = getenv("BSNES_API_PORT") ? atoi(getenv("BSNES_API_PORT")) : 0;
+  bsnesApiServer->start(apiPort > 0 ? apiPort : 5744);
 }
 
 void Debugger::createMemoryEditor() {
@@ -733,6 +735,8 @@ void Debugger::event() {
 void Debugger::saveUsageToDisk() {
   if(!SNES::cartridge.loaded()) return;
   if(!config().debugger.cacheUsageToDisk) return;
+  // A bsnes that runs beside the first one must not write the file the first one keeps.
+  if(getenv("BSNES_NO_USAGE_CACHE")) return;
 
   string usagefile = filepath(nall::basename(cartridge.fileName), config().path.data);
   usagefile << "-usage.bin";

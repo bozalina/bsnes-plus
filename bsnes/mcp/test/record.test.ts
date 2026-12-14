@@ -201,6 +201,61 @@ test("a failed recording is played again by the next pass", async () => {
   assert.equal(again.state.done, 1);
 });
 
+test("several emulators share the recordings: each is played once, from the maps of the one that plays it", async () => {
+  const movies: Record<string, MovieSpec> = {};
+  for (let i = 0; i < 7; i++) movies[`/m/r${i}.bsv`] = { frames: 100 + 60 * i };
+  const fakes = [new Fake(movies), new Fake(movies), new Fake(movies)];
+  const dir = mkdtempSync(join(tmpdir(), "record-"));
+  let ended = 0;
+  const pass = new Pass(fakes.map(f => f.api), { movies: Object.keys(movies), outDir: dir, points: [{ addr: "C30177", read: "001E00", count: 4 }],
+                                                 fast: true, redo: false, stallMs: 30000 }, { sleep: async () => {}, now: () => 0 });
+  pass.onEnd = () => { ended += 1; };
+  await pass.run();
+  assert.equal(pass.state.done, 7);
+  assert.equal(pass.state.emulators, 3);
+  assert.equal(ended, 1);
+  const plays = fakes.flatMap(f => f.bodies.filter((b: any) => b?.wait === false).map((b: any) => b.path));
+  assert.deepEqual([...plays].sort(), Object.keys(movies), "each recording was played by exactly one emulator");
+  assert.ok(fakes.every(f => f.calls.includes("POST /movie/play")), "every emulator took part");
+  for (const path of Object.keys(movies)) {
+    const name = outputName(path);
+    assert.equal(gunzipSync(readFileSync(join(dir, `${name}.usage.bin.gz`))).toString(), `usage of ${path}`);
+    assert.equal(JSON.parse(readFileSync(join(dir, `${name}.json`), "utf8")).frames, movies[path].frames);
+  }
+  // every emulator was set up and put back
+  for (const f of fakes) { assert.equal(f.points, 0); assert.equal(f.sticky, false); assert.deepEqual(f.sync, {}); }
+});
+
+test("an emulator that cannot be reached is out, and the others play everything", async () => {
+  const movies = { "/m/a.bsv": { frames: 100 }, "/m/b.bsv": { frames: 100 } };
+  const good = new Fake(movies);
+  const dead = async () => { throw new Error("Cannot reach bsnes"); };
+  const dir = mkdtempSync(join(tmpdir(), "record-"));
+  const pass = new Pass([dead, good.api], { movies: Object.keys(movies), outDir: dir, points: [], fast: true, redo: false, stallMs: 30000 },
+                        { sleep: async () => {}, now: () => 0 });
+  await pass.run();
+  assert.equal(pass.state.done, 2);
+  assert.match(pass.state.error ?? "", /Cannot reach bsnes/);
+});
+
+test("an emulator that dies in a recording fails that one and takes no more", async () => {
+  const movies: Record<string, MovieSpec> = { "/m/a.bsv": { frames: 100 }, "/m/b.bsv": { frames: 100 }, "/m/c.bsv": { frames: 100 } };
+  const fake = new Fake(movies);
+  let alive = true;
+  const dying = async (method: string, path: string, body?: any) => {
+    if (path === "/usage/save") alive = false;
+    if (!alive) throw new Error("Cannot reach bsnes");
+    return fake.api(method, path, body);
+  };
+  const dir = mkdtempSync(join(tmpdir(), "record-"));
+  const pass = new Pass(dying as any, { movies: Object.keys(movies), outDir: dir, points: [], fast: true, redo: false, stallMs: 30000 },
+                        { sleep: async () => {}, now: () => 0 });
+  await pass.run();
+  assert.deepEqual(pass.state.failed.map(f => f.movie), ["a.bsv"]);
+  assert.equal(pass.state.done, 0);
+  assert.ok(!existsSync(join(dir, "b.json")), "the recordings it never took are left for the next pass");
+});
+
 test("wait returns when the pass ends, or after its time with the pass still running", async () => {
   const { pass } = setup({ "/m/one.bsv": { frames: 100 } });
   pass.start();
@@ -215,7 +270,7 @@ test("wait returns when the pass ends, or after its time with the pass still run
   long.start();
   const during = await long.wait(0.05);
   assert.equal(during.running, true);
-  assert.equal(during.current, "long.bsv");
+  assert.deepEqual(during.playing.map(p => p.movie), ["long.bsv"]);
   long.stop();
   const after = await long.wait(5);
   assert.equal(after.running, false);

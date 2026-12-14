@@ -4,7 +4,7 @@ import { z } from "zod";
 import { spawn } from "child_process";
 import { readFileSync } from "fs";
 import { StepLog, Recorder } from "./steplog.js";
-import { Pass } from "./record.js";
+import type { Pass } from "./record.js";
 
 const BASE_URL = process.env.BSNES_API_URL ?? "http://127.0.0.1:5744";
 
@@ -429,7 +429,12 @@ server.tool(
   "is the pass's state. A recording whose NAME.json says ok is skipped, so a pass that was " +
   "cut short resumes; one that fails is noted and the pass goes on. The pass removes every " +
   "breakpoint first. With fast (default) it runs with the video and audio sync off and " +
-  "restores them at its end. Requires a loaded cartridge with power on.",
+  "restores them at its end. Requires a loaded cartridge with power on. With workers the " +
+  "pass leaves the running bsnes alone: it starts that many more, each on a port of its " +
+  "own with a copy of `rom` under out_dir/workers, shares the recordings among them, and " +
+  "ends them when the pass ends; each opens bsnes's windows. The code of the pass " +
+  "(record.ts, workers.ts) is read when a pass starts, so a change to it needs no restart " +
+  "of this server; a change to a tool's parameters does.",
   {
     movies: z.array(z.string()).optional()
       .describe("Absolute paths of the .bsv files, played in this order"),
@@ -446,15 +451,35 @@ server.tool(
     redo: z.boolean().default(false).describe("Play a recording again though it was played before (default false)"),
     stall_seconds: z.number().int().min(5).max(600).default(30)
       .describe("Give a recording up when no frame has passed for this long (default 30)"),
+    workers: z.number().int().min(0).max(32).default(0)
+      .describe("How many worker emulators to start and share the recordings among (default 0: the running bsnes plays them all)"),
+    rom: z.string().optional()
+      .describe("With workers: the absolute path of the ROM each loads a copy of, e.g. the built ROM"),
+    base_port: z.number().int().min(1024).max(65000).default(5750)
+      .describe("With workers: the debug port of the first; the others follow (default 5750)"),
   },
-  async ({ movies, list, out_dir, log_points, fast, redo, stall_seconds }) => {
+  async ({ movies, list, out_dir, log_points, fast, redo, stall_seconds, workers, rom, base_port }) => {
     if (pass && pass.state.running) throw new Error("A pass is already running; see bsnes_record_status.");
     const paths = movies ?? (list ? readFileSync(list, "utf8").split("\n").map(l => l.trim()).filter(Boolean) : []);
     if (!paths.length) throw new Error("No recordings: give movies or list.");
-    recorder.forgetMovie();
-    pass = new Pass(api as any, { movies: paths, outDir: out_dir, points: log_points, fast, redo, stallMs: stall_seconds * 1000 });
+    // read anew for each pass, so the pass's code can change while the server runs
+    const stamp = Date.now();
+    const record: typeof import("./record.js") = await import(`./record.js?${stamp}`);
+    const options = { movies: paths, outDir: out_dir, points: log_points, fast, redo, stallMs: stall_seconds * 1000 };
+    if (workers > 0) {
+      if (!rom) throw new Error("With workers, give rom: the ROM each loads a copy of.");
+      const bsnesPath = process.env.BSNES_PATH;
+      if (!bsnesPath) throw new Error("BSNES_PATH is not set: the server cannot start a worker bsnes.");
+      const farm: typeof import("./workers.js") = await import(`./workers.js?${stamp}`);
+      const started = await farm.startWorkers(workers, bsnesPath, rom, `${out_dir}/workers`, base_port);
+      pass = new record.Pass(started.map(w => w.api), options);
+      pass.onEnd = () => { for (const w of started) w.kill(); };
+    } else {
+      recorder.forgetMovie();
+      pass = new record.Pass(api as any, options);
+    }
     pass.start();
-    return shown({ started: true, total: paths.length, out_dir });
+    return shown({ started: true, total: paths.length, out_dir, emulators: Math.max(workers, 1) });
   }
 );
 

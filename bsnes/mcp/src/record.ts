@@ -13,8 +13,8 @@
 //   so the pass never has more than one raw map on disk and leaves none.
 //
 //   NAME.json   { movie, path, ok, frames, seconds, port1, port2, polls, impossible,
-//               endFramePolls, fullFramePolls, ran or usage, requests }, where port1 and port2
-//               are the devices that were connected, the four after them say how the
+//               afterEnd, ran or usage, requests }, where port1 and port2
+//               are the devices that were connected, the three after them say how the
 //               recording's answers fitted those devices (GET /movie; Movie in
 //               ui-qt/movie/movie.hpp), and requests is the log the log points gave, each
 //               entry's frame counted from the recording's start; or { movie, path, ok: false,
@@ -177,6 +177,9 @@ export class Pass {
         found = await api("GET", "/ports");
         await api("PUT", "/ports", ports);
       }
+      // A worker just started is running the game from reset. Paused, nothing executes between
+      // a clear of the maps and the start of the recording they are cleared for.
+      await api("POST", "/break");
       await api("DELETE", "/breakpoints");
       await api("DELETE", "/logpoints");
       for (const point of options.points) await api("POST", "/logpoints", point);
@@ -270,7 +273,7 @@ export class Pass {
     let bytes = 0;
     try { bytes = statSync(movie).size; } catch { /* a recording the server cannot stat still played */ }
     return { frames: at.frames as number, bytes, port1: at.port1, port2: at.port2,
-             polls: at.polls, impossible: at.impossible, endFramePolls: at.endFramePolls, fullFramePolls: at.fullFramePolls,
+             polls: at.polls, impossible: at.impossible, afterEnd: at.afterEnd,
              ...kept,
              requests: log.map(e => ({ frame: e.frame - startFrame, pc: e.pc, data: e.data })) };
   }

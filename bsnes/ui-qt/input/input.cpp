@@ -253,6 +253,8 @@ int16_t InputMapper::status(bool port, SNES::Input::Device device, unsigned inde
   if(movie.state == Movie::Playback) {
     result = movie.read();
     movie.polled(device, id, result);
+  } else if(movie.state == Movie::Inactive) {
+    movie.polledAfterEnd();
   } else if(movie.state == Movie::Record) {
     movie.write(result);
   }

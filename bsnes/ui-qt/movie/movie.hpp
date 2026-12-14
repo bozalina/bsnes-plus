@@ -15,14 +15,16 @@ public:
   //   polls       the answers read so far
   //   impossible  the answers that were not 0 for a button no pad has (ids 12 to 15 of a
   //               joypad or of a multitap's pad); a movie played as recorded has none
-  //   framePolls  the answers read in the frame in hand; lastFramePolls, in the frame before
-  //   endFramePolls, fullFramePolls
-  //               those two as they were when the movie ran out. A movie was stopped between
-  //               frames, so played as recorded it runs out at the end of a frame's polls
+  //   afterEnd    the polls made after the movie ran out, before the frame it ran out in was
+  //               over. A recording is stopped between frames, so it holds every answer of its
+  //               last frame: played as recorded it runs out on that frame's last poll and
+  //               this is 0. With other devices it runs out partway through a frame's polls
   unsigned long long polls = 0, impossible = 0;
-  unsigned framePolls = 0, lastFramePolls = 0, endFramePolls = 0, fullFramePolls = 0;
+  unsigned afterEnd = 0;
+  bool endedThisFrame = false;
   void polled(SNES::Input::Device device, unsigned id, int16_t value);
-  void frame() { lastFramePolls = framePolls; framePolls = 0; }
+  void polledAfterEnd() { if(endedThisFrame) afterEnd++; }
+  void frame() { endedThisFrame = false; }
 
 //private:
   file fp;

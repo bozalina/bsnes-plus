@@ -29,6 +29,7 @@ class Fake {
   sync: unknown = "config";
   ports = { port1: "joypad", port2: "none" };
   portsSet: { port1: string; port2: string }[] = [];
+  ranWhileCleared: string[] = [];
   constructor(public movies: Record<string, MovieSpec>, public step = 40) {}
 
   api = async (method: string, path: string, body?: any): Promise<any> => {
@@ -41,7 +42,10 @@ class Fake {
       case "DELETE /logpoints": this.points = 0; this.log = []; return { cleared: true };
       case "DELETE /log": this.log = []; return { cleared: true };
       case "GET /log": return this.log;
-      case "POST /usage/clear": this.usage = ""; this.sticky = body?.sticky ?? this.sticky; return { cleared: true };
+      case "POST /break": this.paused = true; return { paused: true };
+      case "POST /usage/clear":
+        if (!this.paused) this.ranWhileCleared.push("the game ran on after a clear");
+        this.usage = ""; this.sticky = body?.sticky ?? this.sticky; return { cleared: true };
       case "POST /usage/sticky": this.sticky = body.on; return { sticky: body.on };
       case "POST /usage/save": writeFileSync(body.path, `usage of ${this.usage}`); return { saved: body.path };
       case "POST /movie/play": {
@@ -68,7 +72,7 @@ class Fake {
                  frames: this.frame - this.start, paused: this.paused, ...this.ports,
                  // a recording played with a multitap it was not made with has answers on buttons no pad has
                  polls: (this.frame - this.start) * 16, impossible: this.ports.port2 === "multitap" ? 7 : 0,
-                 endFramePolls: 16, fullFramePolls: 16 };
+                 afterEnd: this.ports.port2 === "multitap" ? 3 : 0 };
       }
       case "GET /ports": return { ...this.ports };
       case "PUT /ports": this.ports = { ...this.ports, ...body }; this.portsSet.push({ ...this.ports }); return { ...this.ports };
@@ -117,7 +121,7 @@ test("each recording is played from a cleared map and leaves its map, its reques
   assert.equal(one.frames, 100);
   assert.deepEqual([one.port1, one.port2], ["joypad", "none"]);
   // how the recording's answers fitted the devices
-  assert.deepEqual([one.polls, one.impossible, one.endFramePolls, one.fullFramePolls], [1600, 0, 16, 16]);
+  assert.deepEqual([one.polls, one.impossible, one.afterEnd], [1600, 0, 0]);
   assert.deepEqual(fake.portsSet, [], "with no setup given the ports are left as they are");
   // a request's frame is counted from the recording's start
   assert.deepEqual(one.requests, [{ frame: 10, pc: "C30177", data: [1, 7, 0, 255] }, { frame: 90, pc: "C30177", data: [2, 3, 0, 0] }]);
@@ -134,7 +138,7 @@ test("each recording is played from a cleared map and leaves its map, its reques
 test("the pass sets bsnes up once and puts it back when it ends", async () => {
   const { fake, pass, read } = setup({ "/m/one.bsv": { frames: 50 } });
   await pass.run();
-  assert.equal(fake.calls[0], "DELETE /breakpoints");              // nothing may stop a recording
+  assert.deepEqual(fake.calls.slice(0, 2), ["POST /break", "DELETE /breakpoints"]);    // paused; nothing may stop a recording
   assert.deepEqual(fake.bodies[fake.calls.indexOf("PUT /sync")], { video: false, audio: false });
   assert.deepEqual(fake.sync, {}, "the configuration's sync is restored");
   assert.equal(fake.sticky, false);
@@ -313,6 +317,20 @@ test("a pass given ports plays every recording on them and puts each emulator's 
   }
   assert.deepEqual(fakes[0].portsSet, [{ port1: "joypad", port2: "multitap" }, { port1: "joypad", port2: "none" }]);
   assert.deepEqual(fakes[1].ports, { port1: "joypad", port2: "joypad" });
+});
+
+test("an emulator found running is paused before its maps are cleared, so nothing but the recording marks them", async () => {
+  const movies = { "/m/one.bsv": { frames: 100 } };
+  const fake = new Fake(movies);
+  fake.paused = false;                                // a worker just started: the game is running
+  const dir = mkdtempSync(join(tmpdir(), "record-"));
+  const pass = new Pass(fake.api, { movies: Object.keys(movies), outDir: dir, points: [], fast: true, redo: false, stallMs: 30000 },
+                        { sleep: async () => {}, now: () => 0 });
+  await pass.run();
+  assert.equal(pass.state.done, 1);
+  assert.ok(fake.calls.includes("POST /break"));
+  assert.ok(fake.calls.indexOf("POST /break") < fake.calls.indexOf("POST /usage/clear"));
+  assert.deepEqual(fake.ranWhileCleared, [], "the emulator never ran between a clear and the recording's start");
 });
 
 test("the ports of a pass can be given by a setup.json in the output folder", async () => {

@@ -946,8 +946,7 @@ void BsnesApiServer::setupRoutes() {
                 // how the playback fits the devices: see Movie in ui-qt/movie/movie.hpp
                 {"polls",          movie.polls},
                 {"impossible",     movie.impossible},
-                {"endFramePolls",  movie.endFramePolls},
-                {"fullFramePolls", movie.fullFramePolls},
+                {"afterEnd",       movie.afterEnd},
             };
         }, /*blocking=*/true);
         sendJson(res, result);

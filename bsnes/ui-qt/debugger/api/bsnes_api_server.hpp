@@ -39,6 +39,17 @@ private:
     bool                    _breakOccurred = false;
     json                    _lastBreakResult;
 
+    // ── The movie started last, and the log ──────────────────────────────
+    // Touched on the Qt main thread only: the emulator runs there, and so does every
+    // handler's dispatch().
+    std::string        _moviePath;
+    unsigned long long _movieStartFrame = 0;
+    struct LogPoint { unsigned addr; unsigned read; unsigned count; };
+    struct LogEntry { unsigned long long frame; unsigned pc; std::vector<uint8_t> data; };
+    std::vector<LogPoint> _logPoints;
+    std::vector<LogEntry> _log;
+    void logHit(unsigned pc);
+
     // ── Route registration ───────────────────────────────────────────────
     void setupRoutes();
 

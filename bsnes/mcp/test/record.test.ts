@@ -1,0 +1,224 @@
+// Tests for src/record.ts: the unattended pass that plays recordings and keeps what each ran.
+//
+//   node_modules/.bin/tsx --test test/*.test.ts
+//
+// Nothing here needs bsnes: the debug API is a small made-up machine that plays a movie some
+// frames further each time it is asked how far the movie is.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, existsSync, writeFileSync, readdirSync } from "node:fs";
+import { gunzipSync } from "node:zlib";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Pass, outputName } from "../src/record.js";
+
+type MovieSpec = { frames: number; invalid?: boolean; breaksAt?: number; stallsAt?: number; requests?: [number, number[]][] };
+
+/** bsnes, as the pass sees it. */
+class Fake {
+  calls: string[] = [];
+  bodies: unknown[] = [];
+  frame = 5000;                     // frames since bsnes started
+  start = 0;
+  playing: string | null = null;
+  paused = true;
+  sticky = false;
+  usage = "";                       // what the usage maps hold: the movies played since a clear
+  log: { frame: number; pc: string; data: number[] }[] = [];
+  points = 0;
+  sync: unknown = "config";
+  constructor(public movies: Record<string, MovieSpec>, public step = 40) {}
+
+  api = async (method: string, path: string, body?: any): Promise<any> => {
+    this.calls.push(`${method} ${path}`);
+    this.bodies.push(body);
+    switch (`${method} ${path}`) {
+      case "DELETE /breakpoints": return { deleted: 0 };
+      case "PUT /sync": this.sync = body; return body;
+      case "POST /logpoints": this.points += 1; return { added: 1 };
+      case "DELETE /logpoints": this.points = 0; this.log = []; return { cleared: true };
+      case "DELETE /log": this.log = []; return { cleared: true };
+      case "GET /log": return this.log;
+      case "POST /usage/clear": this.usage = ""; this.sticky = body?.sticky ?? this.sticky; return { cleared: true };
+      case "POST /usage/sticky": this.sticky = body.on; return { sticky: body.on };
+      case "POST /usage/save": writeFileSync(body.path, `usage of ${this.usage}`); return { saved: body.path };
+      case "POST /movie/play": {
+        const spec = this.movies[body.path];
+        if (!spec || spec.invalid) throw new Error("bsnes API error 422: Not a valid movie for the loaded cartridge");
+        assert.equal(body.wait, false, "the pass never holds a request open for a whole movie");
+        this.playing = body.path; this.paused = false; this.start = this.frame; this.usage += body.path;
+        return { played: body.path, playing: true, startFrame: this.start };
+      }
+      case "POST /movie/stop": this.playing = null; this.paused = true; return { playing: false };
+      case "GET /movie": {
+        if (this.playing && !this.paused) {
+          const spec = this.movies[this.playing];
+          const before = this.frame - this.start;
+          let now = Math.min(before + this.step, spec.frames);
+          if (spec.stallsAt !== undefined) now = Math.min(now, spec.stallsAt);
+          if (spec.breaksAt !== undefined && now >= spec.breaksAt) { now = spec.breaksAt; this.paused = true; }
+          for (const [at, data] of spec.requests ?? [])
+            if (at > before && at <= now) this.log.push({ frame: this.start + at, pc: "C30177", data });
+          this.frame = this.start + now;
+          if (now >= spec.frames) { this.playing = null; this.paused = true; }
+        }
+        return { playing: this.playing !== null, path: this.playing ?? "", startFrame: this.start, frame: this.frame,
+                 frames: this.frame - this.start, paused: this.paused, port1: 2, port2: 0 };
+      }
+      case "GET /status": return { paused: this.paused, breakEvent: "BreakpointHit", opcodeAddr: "C01234" };
+    }
+    throw new Error(`the fake has no ${method} ${path}`);
+  };
+}
+
+function setup(movies: Record<string, MovieSpec>, options: Partial<{ fast: boolean; redo: boolean; stallMs: number }> = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "record-"));
+  const fake = new Fake(movies);
+  let clock = 0;
+  const pass = new Pass(fake.api, {
+    movies: Object.keys(movies), outDir: join(dir, "out"),
+    points: [{ addr: "C30177", read: "001E00", count: 4 }], fast: options.fast ?? true, redo: options.redo ?? false,
+    stallMs: options.stallMs ?? 30000,
+  }, { sleep: async ms => { clock += ms; }, now: () => clock });
+  const read = (name: string) => JSON.parse(readFileSync(join(dir, "out", name), "utf8"));
+  return { dir, out: join(dir, "out"), fake, pass, read };
+}
+
+test("a recording's files are named for it, without its folder or its .bsv", () => {
+  assert.equal(outputName("/home/u/Dropbox/game over.bsv"), "game over");
+  assert.equal(outputName("/x/!using Gnome magic.bsv"), "!using Gnome magic");
+});
+
+test("each recording is played from a cleared map and leaves its map, its requests and its length", async () => {
+  const { fake, pass, out, read } = setup({
+    "/m/one.bsv": { frames: 100, requests: [[10, [1, 7, 0, 255]], [90, [2, 3, 0, 0]]] },
+    "/m/two.bsv": { frames: 250 },
+  });
+  await pass.run();
+  assert.deepEqual(pass.state.failed, []);
+  assert.equal(pass.state.done, 2);
+  assert.equal(pass.state.running, false);
+
+  // the map of each is its own: cleared before the recording, saved after it, kept gzipped
+  assert.equal(gunzipSync(readFileSync(join(out, "one.usage.bin.gz"))).toString(), "usage of /m/one.bsv");
+  assert.equal(gunzipSync(readFileSync(join(out, "two.usage.bin.gz"))).toString(), "usage of /m/two.bsv");
+  assert.deepEqual(readdirSync(out).filter(n => n.endsWith(".bin")), [], "the raw map is not kept beside its gzip");
+
+  const one = read("one.json");
+  assert.equal(one.ok, true);
+  assert.equal(one.movie, "one.bsv");
+  assert.equal(one.frames, 100);
+  assert.deepEqual([one.port1, one.port2], [2, 0]);
+  // a request's frame is counted from the recording's start
+  assert.deepEqual(one.requests, [{ frame: 10, pc: "C30177", data: [1, 7, 0, 255] }, { frame: 90, pc: "C30177", data: [2, 3, 0, 0] }]);
+  assert.deepEqual(read("two.json").requests, []);
+  assert.equal(read("two.json").frames, 250);
+
+  // in order, for one recording: clear with sticky, empty the log, play, then read the log and save
+  const first = fake.calls.indexOf("POST /usage/clear");
+  assert.deepEqual(fake.calls.slice(first, first + 3), ["POST /usage/clear", "DELETE /log", "POST /movie/play"]);
+  assert.deepEqual(fake.bodies[first], { sticky: true });
+  assert.ok(fake.calls.indexOf("GET /log") < fake.calls.indexOf("POST /usage/save"));
+});
+
+test("the pass sets bsnes up once and puts it back when it ends", async () => {
+  const { fake, pass, read } = setup({ "/m/one.bsv": { frames: 50 } });
+  await pass.run();
+  assert.equal(fake.calls[0], "DELETE /breakpoints");              // nothing may stop a recording
+  assert.deepEqual(fake.bodies[fake.calls.indexOf("PUT /sync")], { video: false, audio: false });
+  assert.deepEqual(fake.sync, {}, "the configuration's sync is restored");
+  assert.equal(fake.sticky, false);
+  assert.equal(fake.points, 0);
+  const state = read("pass.json");
+  assert.equal(state.running, false);
+  assert.equal(state.done, 1);
+});
+
+test("with fast off the pass leaves the sync alone", async () => {
+  const { fake, pass } = setup({ "/m/one.bsv": { frames: 50 } }, { fast: false });
+  await pass.run();
+  assert.equal(fake.sync, "config");
+  assert.ok(!fake.calls.includes("PUT /sync"));
+});
+
+test("a recording that does not start is noted and the pass goes on", async () => {
+  const { pass, read, out } = setup({ "/m/bad.bsv": { frames: 10, invalid: true }, "/m/good.bsv": { frames: 60 } });
+  await pass.run();
+  assert.equal(pass.state.done, 1);
+  assert.equal(pass.state.failed.length, 1);
+  assert.equal(pass.state.failed[0].movie, "bad.bsv");
+  assert.match(pass.state.failed[0].error, /Not a valid movie/);
+  assert.equal(read("bad.json").ok, false);
+  assert.ok(!existsSync(join(out, "bad.usage.bin.gz")));
+  assert.equal(read("good.json").ok, true);
+});
+
+test("a recording something stops is a failure: its map would be of part of it", async () => {
+  const { fake, pass, read, out } = setup({ "/m/cut.bsv": { frames: 500, breaksAt: 120 }, "/m/next.bsv": { frames: 60 } });
+  await pass.run();
+  assert.equal(pass.state.failed.length, 1);
+  assert.match(pass.state.failed[0].error, /stopped at frame 120/);
+  assert.ok(fake.calls.includes("POST /movie/stop"));
+  assert.ok(!existsSync(join(out, "cut.usage.bin.gz")));
+  assert.equal(read("next.json").ok, true);
+});
+
+test("a recording whose frames stop advancing is given up after the stall time", async () => {
+  const { pass, read } = setup({ "/m/hung.bsv": { frames: 500, stallsAt: 80 }, "/m/next.bsv": { frames: 60 } }, { stallMs: 2000 });
+  await pass.run();
+  assert.match(pass.state.failed[0].error, /no frame for 2 s at frame 80/);
+  assert.equal(read("next.json").ok, true);
+});
+
+test("a recording already played is not played again, so a pass resumes; redo plays it again", async () => {
+  const movies = { "/m/one.bsv": { frames: 100 }, "/m/two.bsv": { frames: 100 } };
+  const first = setup(movies);
+  await first.pass.run();
+  // the same folder, a new pass
+  const fake = new Fake(movies);
+  const again = new Pass(fake.api, { movies: Object.keys(movies), outDir: first.out, points: [], fast: true, redo: false, stallMs: 30000 },
+                         { sleep: async () => {}, now: () => 0 });
+  await again.run();
+  assert.equal(again.state.skipped, 2);
+  assert.equal(again.state.done, 0);
+  assert.ok(!fake.calls.includes("POST /movie/play"));
+
+  const redo = new Pass(fake.api, { movies: Object.keys(movies), outDir: first.out, points: [], fast: true, redo: true, stallMs: 30000 },
+                        { sleep: async () => {}, now: () => 0 });
+  await redo.run();
+  assert.equal(redo.state.done, 2);
+});
+
+test("a failed recording is played again by the next pass", async () => {
+  const movies: Record<string, MovieSpec> = { "/m/one.bsv": { frames: 100, invalid: true } };
+  const first = setup(movies);
+  await first.pass.run();
+  movies["/m/one.bsv"].invalid = false;
+  const fake = new Fake(movies);
+  const again = new Pass(fake.api, { movies: Object.keys(movies), outDir: first.out, points: [], fast: true, redo: false, stallMs: 30000 },
+                         { sleep: async () => {}, now: () => 0 });
+  await again.run();
+  assert.equal(again.state.done, 1);
+});
+
+test("wait returns when the pass ends, or after its time with the pass still running", async () => {
+  const { pass } = setup({ "/m/one.bsv": { frames: 100 } });
+  pass.start();
+  const state = await pass.wait(60);
+  assert.equal(state.running, false);
+  assert.equal(state.done, 1);
+
+  // a pass that never ends: real time, a short wait
+  const fake = new Fake({ "/m/long.bsv": { frames: 1e9 } }, 1);
+  const dir = mkdtempSync(join(tmpdir(), "record-"));
+  const long = new Pass(fake.api, { movies: ["/m/long.bsv"], outDir: dir, points: [], fast: true, redo: false, stallMs: 30000 });
+  long.start();
+  const during = await long.wait(0.05);
+  assert.equal(during.running, true);
+  assert.equal(during.current, "long.bsv");
+  long.stop();
+  const after = await long.wait(5);
+  assert.equal(after.running, false);
+  assert.equal(after.stopped, true);
+  assert.ok(fake.calls.includes("POST /movie/stop"));
+});

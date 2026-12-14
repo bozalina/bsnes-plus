@@ -2,7 +2,9 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { spawn } from "child_process";
+import { readFileSync } from "fs";
 import { StepLog, Recorder } from "./steplog.js";
+import { Pass } from "./record.js";
 
 const BASE_URL = process.env.BSNES_API_URL ?? "http://127.0.0.1:5744";
 
@@ -357,17 +359,130 @@ server.tool(
   "breakpointHit, opcodeAddr, disasm, cpu); the movie stays armed, so bsnes_resume " +
   "continues it to the next breakpoint or to its end, where the emulator pauses " +
   "again. Because it plays in real time, the call " +
-  "blocks for roughly the movie's length. Requires a loaded cartridge with power on " +
-  "that supports save states.",
+  "blocks for roughly the movie's length, and bsnes gives a blocking call up after ten " +
+  "minutes. With wait=false the call returns at once and the movie plays on: " +
+  "bsnes_movie_status says how far it is, and it ends paused as always. Requires a " +
+  "loaded cartridge with power on that supports save states.",
   {
     path: z.string()
       .describe("Absolute filesystem path to a .bsv movie recorded on the loaded cartridge, e.g. '/home/user/som-20260804-101500.bsv'"),
+    wait: z.boolean().default(true)
+      .describe("Block until the movie ends or a breakpoint fires (default). false: start it and return"),
   },
-  async ({ path }) => {
+  async ({ path, wait }) => {
     recorder.forgetMovie();
-    const answer = await api("POST", "/movie/play", { path });
+    const answer = await api("POST", "/movie/play", wait ? { path } : { path, wait: false });
     recorder.logMovie("bsnes_play_movie", answer);
     return shown(answer);
+  }
+);
+
+server.tool(
+  "bsnes_movie_status",
+  "Where the movie started last is: playing or not, the frames it has played, whether the " +
+  "emulator is paused, and the controller ports bsnes is set to. A movie that is playing " +
+  "while the emulator is paused was stopped by a breakpoint or a break; one that is not " +
+  "playing has ended or was never started. Safe to call at any time; logs nothing.",
+  {},
+  async () => shown(await api("GET", "/movie"))
+);
+
+// Usage maps
+
+server.tool(
+  "bsnes_usage_clear",
+  "Clear the usage maps of the S-CPU and the SPC700, so that what is saved next holds only " +
+  "what ran since. The file bsnes caches beside the ROM loses nothing: bsnes keeps what the " +
+  "maps held and writes it with what they gain. sticky=true keeps an address's executed bit " +
+  "through a later write to it (bsnes clears it on a write otherwise), so RAM code that is " +
+  "written over still shows; it stays on until it is set off.",
+  {
+    sticky: z.boolean().optional()
+      .describe("Set whether a write leaves the executed bit alone. Omitted: unchanged"),
+  },
+  async ({ sticky }) => shown(await api("POST", "/usage/clear", sticky === undefined ? {} : { sticky }))
+);
+
+server.tool(
+  "bsnes_usage_save",
+  "Write the usage maps to a file on the bsnes host, as bsnes caches them: 16 MB of S-CPU " +
+  "bus, one byte an address, then 64 KB of SPC700 memory. Bit $20 of a byte says it executed.",
+  {
+    path: z.string().describe("Absolute path of the file to write"),
+  },
+  async ({ path }) => shown(await api("POST", "/usage/save", { path }))
+);
+
+// The unattended pass over recordings (record.ts)
+
+let pass: Pass | null = null;
+
+server.tool(
+  "bsnes_record_start",
+  "Start an unattended pass: play each recording to its end, one after another, and keep " +
+  "what each ran. Returns at once; the pass runs in this server, so no call is held open " +
+  "while a recording plays. bsnes_record_status reports and can wait. For each recording " +
+  "the usage maps are cleared (sticky), the recording is played with nothing to stop it, " +
+  "and out_dir gains NAME.usage.bin.gz (the maps, gzipped) and NAME.json (its length in " +
+  "frames, the ports, and the log: one entry each time a log point's address executed, " +
+  "with the frame counted from the recording's start and the bytes read). pass.json there " +
+  "is the pass's state. A recording whose NAME.json says ok is skipped, so a pass that was " +
+  "cut short resumes; one that fails is noted and the pass goes on. The pass removes every " +
+  "breakpoint first. With fast (default) it runs with the video and audio sync off and " +
+  "restores them at its end. Requires a loaded cartridge with power on.",
+  {
+    movies: z.array(z.string()).optional()
+      .describe("Absolute paths of the .bsv files, played in this order"),
+    list: z.string().optional()
+      .describe("Instead of movies: the absolute path of a text file with one .bsv path a line"),
+    out_dir: z.string().describe("Absolute path of the folder to write into; it is made if missing"),
+    log_points: z.array(z.object({
+      addr: z.string().describe("The S-CPU address whose execution is logged, in hex, as the bus address the code runs at (no mirrors)"),
+      read: z.string().describe("The S-CPU bus address to read from at that moment, in hex"),
+      count: z.number().int().min(1).max(16).default(1).describe("How many bytes to read (1 to 16)"),
+    })).max(8).default([])
+      .describe("What to log, without stopping, while each recording plays"),
+    fast: z.boolean().default(true).describe("Run with the video and audio sync off (default true)"),
+    redo: z.boolean().default(false).describe("Play a recording again though it was played before (default false)"),
+    stall_seconds: z.number().int().min(5).max(600).default(30)
+      .describe("Give a recording up when no frame has passed for this long (default 30)"),
+  },
+  async ({ movies, list, out_dir, log_points, fast, redo, stall_seconds }) => {
+    if (pass && pass.state.running) throw new Error("A pass is already running; see bsnes_record_status.");
+    const paths = movies ?? (list ? readFileSync(list, "utf8").split("\n").map(l => l.trim()).filter(Boolean) : []);
+    if (!paths.length) throw new Error("No recordings: give movies or list.");
+    recorder.forgetMovie();
+    pass = new Pass(api as any, { movies: paths, outDir: out_dir, points: log_points, fast, redo, stallMs: stall_seconds * 1000 });
+    pass.start();
+    return shown({ started: true, total: paths.length, out_dir });
+  }
+);
+
+server.tool(
+  "bsnes_record_status",
+  "The state of the unattended pass: running or not, how many recordings are done, " +
+  "skipped and failed (each failure with its reason), the recording in hand and its frame, " +
+  "the frames played and the seconds run. With wait_seconds it returns when the pass ends, " +
+  "or after that long if the pass is still running then.",
+  {
+    wait_seconds: z.number().min(0).max(600).default(0)
+      .describe("Wait up to this long for the pass to end (default 0: answer now)"),
+  },
+  async ({ wait_seconds }) => {
+    if (!pass) throw new Error("No pass has been started in this run of the server.");
+    return shown(await pass.wait(wait_seconds));
+  }
+);
+
+server.tool(
+  "bsnes_record_stop",
+  "End the unattended pass: the recording in hand is stopped and is not kept, and no other " +
+  "is started. What was played stays in out_dir, and a new pass resumes after it.",
+  {},
+  async () => {
+    if (!pass) throw new Error("No pass has been started in this run of the server.");
+    pass.stop();
+    return shown(await pass.wait(10));
   }
 );
 

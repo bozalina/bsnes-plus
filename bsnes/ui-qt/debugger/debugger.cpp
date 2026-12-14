@@ -304,6 +304,8 @@ void Debugger::modifySystemState(unsigned state) {
     
     memset(SNES::cpu.usage, 0x00, 1 << 24);
     memset(SNES::smp.usage, 0x00, 1 << 16);
+    delete[] heldCpuUsage; heldCpuUsage = nullptr;
+    delete[] heldSmpUsage; heldSmpUsage = nullptr;
     
     memset(SNES::sa1.usage, 0x00, 1 << 24);
     memset(SNES::superfx.usage, 0x00, 1 << 23);
@@ -737,8 +739,18 @@ void Debugger::saveUsageToDisk() {
 
   file fp;
   if(fp.open(usagefile, file::mode::write)) {
-    fp.write(SNES::cpu.usage, 1 << 24);
-    fp.write(SNES::smp.usage, 1 << 16);
+    if(heldCpuUsage) {
+      // the live maps were cleared since the cartridge loaded: the file is what they held then
+      // with what they hold now
+      uint8_t *all = new uint8_t[(1 << 24) + (1 << 16)];
+      for(unsigned i = 0; i < 1 << 24; i++) all[i] = SNES::cpu.usage[i] | heldCpuUsage[i];
+      for(unsigned i = 0; i < 1 << 16; i++) all[(1 << 24) + i] = SNES::smp.usage[i] | heldSmpUsage[i];
+      fp.write(all, (1 << 24) + (1 << 16));
+      delete[] all;
+    } else {
+      fp.write(SNES::cpu.usage, 1 << 24);
+      fp.write(SNES::smp.usage, 1 << 16);
+    }
     if(SNES::cartridge.has_sa1())
       fp.write(SNES::sa1.usage, 1 << 24);
     if(SNES::cartridge.has_superfx())
@@ -747,6 +759,18 @@ void Debugger::saveUsageToDisk() {
       fp.write(SNES::supergameboy.usage_, 1 << 24);
     fp.close();
   }
+}
+
+// Clears the S-CPU's and the SPC700's usage maps, keeping what they held for the cached file.
+void Debugger::clearUsage() {
+  if(!heldCpuUsage) {
+    heldCpuUsage = new uint8_t[1 << 24]();
+    heldSmpUsage = new uint8_t[1 << 16]();
+  }
+  for(unsigned i = 0; i < 1 << 24; i++) heldCpuUsage[i] |= SNES::cpu.usage[i];
+  for(unsigned i = 0; i < 1 << 16; i++) heldSmpUsage[i] |= SNES::smp.usage[i];
+  memset(SNES::cpu.usage, 0x00, 1 << 24);
+  memset(SNES::smp.usage, 0x00, 1 << 16);
 }
 
 // update "auto refresh" tool windows

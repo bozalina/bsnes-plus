@@ -46,6 +46,10 @@ void CPUDebugger::op_step() {
   usage[regs.pc] |= UsageOpcode | (regs.p.m << 1) | (regs.p.x << 0);
   opcode_pc = regs.pc;
 
+  for(unsigned n = 0; n < debugger.logpoint_count; n++) {
+    if(debugger.logpoint[n] == (unsigned)regs.pc && debugger.log_hit) debugger.log_hit(regs.pc);
+  }
+
   if(debugger.step_cpu &&
       (debugger.step_type == Debugger::StepType::StepInto ||
        (debugger.step_type >= Debugger::StepType::StepOver && debugger.call_count < 0))) {
@@ -152,7 +156,7 @@ void CPUDebugger::op_write(uint32 addr, uint8 data) {
   debugger.breakpoint_test(Debugger::Breakpoint::Source::CPUBus, Debugger::Breakpoint::Mode::Write, addr, data);
   CPU::op_write(addr, data);
   usage[addr] |= UsageWrite;
-  usage[addr] &= ~UsageExec;
+  if(!debugger.usage_sticky_exec) usage[addr] &= ~UsageExec;
 }
 
 // $2180 MMIO-based WRAM access

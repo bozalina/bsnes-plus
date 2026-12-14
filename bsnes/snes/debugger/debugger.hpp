@@ -69,6 +69,19 @@ public:
   bool break_on_brk;
   bool log_without_break;
 
+  // Log points: S-CPU addresses whose execution is reported and never stops the run. op_step
+  // calls log_hit with the address when the program counter equals one, exactly: no mirror is
+  // tried, so a log point is set at the bus address the code runs at.
+  enum { LogPointLimit = 8 };
+  unsigned logpoint[LogPointLimit];
+  unsigned logpoint_count;
+  nall::function<void (unsigned)> log_hit;
+
+  // While set, a write leaves an address's UsageExec bit as it is, so a usage map taken at
+  // the end of a run holds everything that executed during it, RAM code later written over
+  // included. Clear, a write clears the bit, as bsnes-plus always has.
+  bool usage_sticky_exec;
+
   enum class StepType : unsigned {
     None, StepToNMI, StepToIRQ, StepToVBlank, StepToHBlank, StepInto, StepOver, StepOut
   } step_type;

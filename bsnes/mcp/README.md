@@ -64,6 +64,12 @@ Or to run without building first:
 | `bsnes_set_registers` | Write registers and/or flags |
 | `bsnes_disassemble_current` | Disassemble the current instruction |
 | `bsnes_get_usage` | Per-byte execution history |
+| `bsnes_usage_clear` | Clear the usage maps; the cached file keeps what they held |
+| `bsnes_usage_save` | Write the usage maps to a file |
+| `bsnes_movie_status` | How far the movie started last is |
+| `bsnes_record_start` | Start an unattended pass: play recordings one after another, and keep each one's usage map, its length and a log of chosen addresses |
+| `bsnes_record_status` | The state of the pass; can wait for its end |
+| `bsnes_record_stop` | End the pass |
 | `bsnes_read_memory` | Read from a memory bus |
 | `bsnes_write_memory` | Write to a memory bus |
 | `bsnes_list_breakpoints` | List all breakpoints |

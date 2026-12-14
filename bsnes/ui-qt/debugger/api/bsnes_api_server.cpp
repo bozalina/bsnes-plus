@@ -134,6 +134,21 @@ void BsnesApiServer::notifyBreak() {
     _breakCv.notify_one();
 }
 
+// ── logHit ────────────────────────────────────────────────────────────────────
+// Called by the S-CPU's debugger, on the Qt main thread, as a log point's address is about
+// to execute.
+
+void BsnesApiServer::logHit(unsigned pc) {
+    if (_log.size() >= 1000000) return;   // a log point on a hot address must not eat the host
+    for (const LogPoint& p : _logPoints) {
+        if (p.addr != pc) continue;
+        LogEntry e{interface.framesTotal, pc, {}};
+        for (unsigned i = 0; i < p.count; ++i)
+            e.data.push_back(SNES::debugger.read(SNES::Debugger::MemorySource::CPUBus, p.read + i));
+        _log.push_back(std::move(e));
+    }
+}
+
 // ── doStep ────────────────────────────────────────────────────────────────────
 // Triggers a step on the Qt thread, then blocks the HTTP-handler thread until
 // the emulator fires the next break event (or timeout).
@@ -809,6 +824,15 @@ void BsnesApiServer::setupRoutes() {
                       "(wrong game, corrupt, or serializer-version mismatch).");
             return;
         }
+        dispatch([&]() { _moviePath = path; _movieStartFrame = startFrame; }, /*blocking=*/true);
+
+        // "wait": false returns now and leaves the movie playing. GET /movie says how far it
+        // is; it ends as it always does, paused at the end of its last frame. The way to play
+        // a long recording with no request held open.
+        if (body.contains("wait") && body["wait"].is_boolean() && !body["wait"].get<bool>()) {
+            sendJson(res, {{"played", path}, {"playing", true}, {"startFrame", startFrame}});
+            return;
+        }
 
         // Wait for EOF or a breakpoint. A breakpoint during a normal run routes
         // through Debugger::event() -> notifyBreak(), signalling _breakCv; EOF sets
@@ -876,6 +900,158 @@ void BsnesApiServer::setupRoutes() {
         endResult["stopped"]    = "completed";
         endResult["startFrame"] = startFrame;
         sendJson(res, endResult);
+    });
+
+    // ── GET /movie, POST /movie/stop ─────────────────────────────────────────
+    // Where the movie started last is: whether it still plays, the frames it has played, and
+    // whether the emulator is paused. A movie that is playing while the emulator is paused was
+    // stopped by something (a breakpoint, a break); one that is neither has ended.
+    _svr->Get("/movie", [this](const httplib::Request&, httplib::Response& res) {
+        json result;
+        dispatch([&]() {
+            result = {
+                {"playing",    movie.state == Movie::Playback},
+                {"path",       _moviePath},
+                {"startFrame", _movieStartFrame},
+                {"frame",      (unsigned long long)interface.framesTotal},
+                {"frames",     (unsigned long long)(interface.framesTotal - _movieStartFrame)},
+                {"paused",     (bool)application.debug},
+                {"port1",      (unsigned)config().input.port1},
+                {"port2",      (unsigned)config().input.port2},
+            };
+        }, /*blocking=*/true);
+        sendJson(res, result);
+    });
+
+    _svr->Post("/movie/stop", [this](const httplib::Request&, httplib::Response& res) {
+        dispatch([]() {
+            movie.stop();
+            application.debug    = true;
+            application.debugrun = false;
+        }, /*blocking=*/true);
+        sendJson(res, {{"playing", false}});
+    });
+
+    // ── POST /usage/clear, POST /usage/save, POST /usage/sticky ──────────────
+    // The usage maps of the S-CPU and the SPC700, for taking what one run executed: clear,
+    // run, save. A clear keeps what the maps held for the file bsnes caches beside the ROM, so
+    // that file still only gains. "sticky" keeps an address's executed bit through a later
+    // write to it, so RAM code that is written over still shows in the saved map. It is a flag of the
+    // core and stays as set until it is set again, so whoever turns it on turns it off.
+    _svr->Post("/usage/clear", [this](const httplib::Request& req, httplib::Response& res) {
+        if (!requireLoaded(res)) return;
+        json body = json::parse(req.body, nullptr, /*allow_exceptions=*/false);
+        dispatch([&]() {
+            debugger->clearUsage();
+            if (body.is_object() && body.contains("sticky") && body["sticky"].is_boolean())
+                SNES::debugger.usage_sticky_exec = body["sticky"].get<bool>();
+        }, /*blocking=*/true);
+        sendJson(res, {{"cleared", true}, {"sticky", (bool)SNES::debugger.usage_sticky_exec}});
+    });
+
+    _svr->Post("/usage/sticky", [this](const httplib::Request& req, httplib::Response& res) {
+        json body = json::parse(req.body, nullptr, /*allow_exceptions=*/false);
+        if (!body.is_object() || !body.contains("on") || !body["on"].is_boolean()) {
+            sendError(res, 400, "MISSING_PARAM", "'on' (boolean) is required."); return;
+        }
+        bool on = body["on"].get<bool>();
+        dispatch([&]() { SNES::debugger.usage_sticky_exec = on; }, /*blocking=*/true);
+        sendJson(res, {{"sticky", on}});
+    });
+
+    // Writes the two maps as the cached file has them: 16 MB of S-CPU bus, 64 KB of SPC700.
+    _svr->Post("/usage/save", [this](const httplib::Request& req, httplib::Response& res) {
+        if (!requireLoaded(res)) return;
+        json body = json::parse(req.body, nullptr, /*allow_exceptions=*/false);
+        if (!body.is_object() || !body.contains("path") || !body["path"].is_string()) {
+            sendError(res, 400, "MISSING_PARAM", "'path' (string) is required."); return;
+        }
+        std::string path = body["path"].get<std::string>();
+        bool written = false;
+        dispatch([&]() {
+            FILE* f = fopen(path.c_str(), "wb");
+            if (!f) return;
+            written = fwrite(SNES::cpu.usage, 1, 1 << 24, f) == (1 << 24)
+                   && fwrite(SNES::smp.usage, 1, 1 << 16, f) == (1 << 16);
+            written = (fclose(f) == 0) && written;
+        }, /*blocking=*/true);
+        if (!written) {
+            sendError(res, 422, "WRITE_FAILED", "Could not write the usage maps to " + path); return;
+        }
+        sendJson(res, {{"saved", path}, {"bytes", (1 << 24) + (1 << 16)}});
+    });
+
+    // ── /logpoints, /log ─────────────────────────────────────────────────────
+    // A log point is an S-CPU address and a stretch of the S-CPU bus to read when the address
+    // executes. Each time it does, the log gains the frame, the address and the bytes read,
+    // and the run goes on. The address is compared exactly, with no mirrors.
+    _svr->Post("/logpoints", [this](const httplib::Request& req, httplib::Response& res) {
+        json body = json::parse(req.body, nullptr, /*allow_exceptions=*/false);
+        unsigned addr = 0, read = 0, count = 0;
+        try {
+            addr  = (unsigned)std::stoul(body.at("addr").get<std::string>(), nullptr, 16);
+            read  = (unsigned)std::stoul(body.at("read").get<std::string>(), nullptr, 16);
+            count = body.value("count", 1u);
+        } catch (...) {
+            sendError(res, 400, "INVALID_BODY",
+                      "Expected {addr: hex string, read: hex string, count: 1..16}."); return;
+        }
+        if (count < 1 || count > 16) {
+            sendError(res, 400, "INVALID_PARAM", "'count' is 1 to 16."); return;
+        }
+        bool added = false;
+        dispatch([&]() {
+            if (_logPoints.size() >= SNES::Debugger::LogPointLimit) return;
+            _logPoints.push_back({addr & 0xFFFFFF, read & 0xFFFFFF, count});
+            SNES::debugger.logpoint[SNES::debugger.logpoint_count++] = addr & 0xFFFFFF;
+            SNES::debugger.log_hit = { &BsnesApiServer::logHit, this };
+            added = true;
+        }, /*blocking=*/true);
+        if (!added) { sendError(res, 409, "FULL", "No more than 8 log points."); return; }
+        sendJson(res, {{"added", 1}});
+    });
+
+    _svr->Delete("/logpoints", [this](const httplib::Request&, httplib::Response& res) {
+        dispatch([&]() {
+            SNES::debugger.logpoint_count = 0;
+            _logPoints.clear();
+            _log.clear();
+        }, /*blocking=*/true);
+        sendJson(res, {{"cleared", true}});
+    });
+
+    _svr->Get("/log", [this](const httplib::Request&, httplib::Response& res) {
+        json result = json::array();
+        dispatch([&]() {
+            for (const LogEntry& e : _log)
+                result.push_back({{"frame", e.frame}, {"pc", hexStr(e.pc, 6)}, {"data", e.data}});
+        }, /*blocking=*/true);
+        sendJson(res, result);
+    });
+
+    _svr->Delete("/log", [this](const httplib::Request&, httplib::Response& res) {
+        dispatch([&]() { _log.clear(); }, /*blocking=*/true);
+        sendJson(res, {{"cleared", true}});
+    });
+
+    // ── PUT /sync ────────────────────────────────────────────────────────────
+    // Whether the run waits for the video and the audio drivers. With both off it runs as
+    // fast as the host allows, which is what an unattended pass over recordings wants. A
+    // field left out takes the configuration's value, so an empty body restores it. Nothing
+    // here changes the configuration bsnes writes when it exits.
+    _svr->Put("/sync", [this](const httplib::Request& req, httplib::Response& res) {
+        json body = json::parse(req.body, nullptr, /*allow_exceptions=*/false);
+        bool video = false, audio = false;
+        dispatch([&]() {
+            video = config().video.synchronize;
+            audio = config().audio.synchronize;
+            if (body.is_object() && body.contains("video") && body["video"].is_boolean())
+                video = body["video"].get<bool>();
+            if (body.is_object() && body.contains("audio") && body["audio"].is_boolean())
+                audio = body["audio"].get<bool>();
+            utility.updateAvSync(video, audio);
+        }, /*blocking=*/true);
+        sendJson(res, {{"video", video}, {"audio", audio}});
     });
 
     // ── GET /trace, POST /trace ──────────────────────────────────────────────

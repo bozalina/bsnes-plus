@@ -62,6 +62,7 @@ public slots:
   void synchronize();
   void frameTick();
   void saveUsageToDisk();
+  void clearUsage();
 
   void toggleRunStatus();
   void stepAction();
@@ -81,6 +82,11 @@ private:
 
   unsigned frameCounter;
   QTimer *usageTimer;
+  // What the S-CPU's and the SPC700's usage maps held at each clearUsage() since the cartridge
+  // loaded, or null. saveUsageToDisk() writes it with the live maps, so the cached file only
+  // ever gains.
+  uint8_t *heldCpuUsage = nullptr;
+  uint8_t *heldSmpUsage = nullptr;
   string defaultSymbolsCPU;
   string defaultSymbolsCPUWithSA1;
   string defaultSymbolsCPUWithSFX;

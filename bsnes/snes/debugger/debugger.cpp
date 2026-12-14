@@ -227,6 +227,8 @@ Debugger::Debugger() {
   break_on_wdm = false;
   break_on_brk = false;
   log_without_break = false;
+  logpoint_count = 0;
+  usage_sticky_exec = false;
 
   step_type = StepType::None;
 }

@@ -5,15 +5,20 @@
 //
 //   what is kept of the usage maps at the recording's end. The raw maps are 16 MB of S-CPU bus,
 //   then 64 KB of SPC700 memory, cleared with "sticky" on, so a byte that executed keeps its
-//   executed bit when it is written later. They are saved to NAME.usage.bin, and then:
-//     with a reduce command   the command is run with {raw} and {out} in its arguments replaced
-//                             by that file and by NAME.ran.tsv, which it writes;
+//   executed bit when it is written later. With them the emulator records which way every
+//   conditional branch went, in two arm maps of the same sizes (bit 0 on a branch's address:
+//   taken; bit 1: not taken), which follow the usage maps in the file. All four are saved to
+//   NAME.usage.bin, and then:
+//     with a reduce command   the command is run with {raw}, {out} and {arms} in its arguments
+//                             replaced by that file, by NAME.ran.tsv and by NAME.arms.tsv; it
+//                             writes the ones it is given;
 //     with none               NAME.usage.bin.gz, the raw maps gzipped.
 //   Either way the raw file is deleted at once, and only one emulator at a time is in this step,
 //   so the pass never has more than one raw map on disk and leaves none.
 //
 //   NAME.json   { movie, path, ok, frames, seconds, port1, port2, polls, impossible,
-//               afterEnd, ran or usage, requests }, where port1 and port2
+//               afterEnd, ran or usage, arms, requests }, where arms is there when the
+//               reduce command was given {arms}, port1 and port2
 //               are the devices that were connected, the three after them say how the
 //               recording's answers fitted those devices (GET /movie; Movie in
 //               ui-qt/movie/movie.hpp), and requests is the log the log points gave, each
@@ -213,7 +218,8 @@ export class Pass {
       state.error ??= message(e);       // this emulator is out; the others go on
     } finally {
       // put the emulator back as it was found, whatever ended its part
-      for (const [method, path, body] of [["POST", "/usage/sticky", { on: false }], ["DELETE", "/logpoints", undefined],
+      for (const [method, path, body] of [["POST", "/usage/sticky", { on: false }], ["POST", "/usage/arms", { on: false }],
+                                          ["DELETE", "/logpoints", undefined],
                                           ...(options.fast ? [["PUT", "/sync", {}]] : []),
                                           ...(found ? [["PUT", "/ports", { port1: found.port1, port2: found.port2 }]] : []),
                                          ] as [any, string, unknown][]) {
@@ -243,7 +249,7 @@ export class Pass {
   /** Plays one recording to its end and writes its map. Null when the pass was told to stop. */
   private async playOne(api: Api, movie: string, name: string, playing: { frames: number }) {
     const { options } = this;
-    await api("POST", "/usage/clear", { sticky: true });
+    await api("POST", "/usage/clear", { sticky: true, arms: true });
     await api("DELETE", "/log");
     const started = await api("POST", "/movie/play", { path: movie, wait: false });
     const startFrame: number = started.startFrame;
@@ -282,7 +288,7 @@ export class Pass {
    * Saves an emulator's usage maps to a raw file, makes what is kept of it, and deletes it.
    * One emulator at a time: the others wait, so the pass never has two raw maps on disk.
    */
-  private async keepMap(api: Api, name: string): Promise<{ ran: string } | { usage: string }> {
+  private async keepMap(api: Api, name: string): Promise<{ ran: string; arms?: string } | { usage: string }> {
     const { options } = this;
     const turn = this.mapTurn;
     let done!: () => void;
@@ -290,11 +296,13 @@ export class Pass {
     await turn;
     const raw = join(options.outDir, `${name}.usage.bin`);
     try {
-      await api("POST", "/usage/save", { path: raw });
+      await api("POST", "/usage/save", { path: raw, arms: true });
       if (options.reduce) {
         const out = join(options.outDir, `${name}.ran.tsv`);
-        await this.deps.run!(options.reduce.map(a => (a === "{raw}" ? raw : a === "{out}" ? out : a)));
-        return { ran: `${name}.ran.tsv` };
+        const arms = join(options.outDir, `${name}.arms.tsv`);
+        await this.deps.run!(options.reduce.map(a => (a === "{raw}" ? raw : a === "{out}" ? out : a === "{arms}" ? arms : a)));
+        return options.reduce.includes("{arms}") ? { ran: `${name}.ran.tsv`, arms: `${name}.arms.tsv` }
+                                                 : { ran: `${name}.ran.tsv` };
       }
       writeFileSync(`${raw}.gz`, gzipSync(readFileSync(raw)));
       return { usage: `${name}.usage.bin.gz` };

@@ -408,22 +408,31 @@ server.tool(
   "what ran since. The file bsnes caches beside the ROM loses nothing: bsnes keeps what the " +
   "maps held and writes it with what they gain. sticky=true keeps an address's executed bit " +
   "through a later write to it (bsnes clears it on a write otherwise), so RAM code that is " +
-  "written over still shows; it stays on until it is set off.",
+  "written over still shows; it stays on until it is set off. arms=true records which way " +
+  "every conditional branch goes from here on, in an arm map for each CPU that is cleared " +
+  "with the usage maps: bit 0 on a branch's address when it was taken, bit 1 when it was " +
+  "not; it stays on until it is set off too.",
   {
     sticky: z.boolean().optional()
       .describe("Set whether a write leaves the executed bit alone. Omitted: unchanged"),
+    arms: z.boolean().optional()
+      .describe("Set whether the CPUs record each conditional branch's arms. Omitted: unchanged"),
   },
-  async ({ sticky }) => shown(await api("POST", "/usage/clear", sticky === undefined ? {} : { sticky }))
+  async ({ sticky, arms }) => shown(await api("POST", "/usage/clear", { ...(sticky === undefined ? {} : { sticky }),
+                                                                          ...(arms === undefined ? {} : { arms }) }))
 );
 
 server.tool(
   "bsnes_usage_save",
   "Write the usage maps to a file on the bsnes host, as bsnes caches them: 16 MB of S-CPU " +
-  "bus, one byte an address, then 64 KB of SPC700 memory. Bit $20 of a byte says it executed.",
+  "bus, one byte an address, then 64 KB of SPC700 memory. Bit $20 of a byte says it executed. " +
+  "With arms=true the two arm maps follow, the same sizes again: bit 0 of a byte says the " +
+  "conditional branch there was taken, bit 1 that it was not, since arms were last cleared.",
   {
     path: z.string().describe("Absolute path of the file to write"),
+    arms: z.boolean().default(false).describe("Write the arm maps after the usage maps (default false)"),
   },
-  async ({ path }) => shown(await api("POST", "/usage/save", { path }))
+  async ({ path, arms }) => shown(await api("POST", "/usage/save", { path, arms }))
 );
 
 // The unattended pass over recordings (record.ts)
@@ -435,8 +444,9 @@ server.tool(
   "Start an unattended pass: play each recording to its end, one after another, and keep " +
   "what each ran. Returns at once; the pass runs in this server, so no call is held open " +
   "while a recording plays. bsnes_record_status reports and can wait. For each recording " +
-  "the usage maps are cleared (sticky), the recording is played with nothing to stop it, " +
-  "and out_dir gains NAME.usage.bin.gz (the maps, gzipped) and NAME.json (its length in " +
+  "the usage maps and the arm maps are cleared (sticky, with arms recorded), the recording " +
+  "is played with nothing to stop it, and out_dir gains NAME.usage.bin.gz (the four maps, " +
+  "gzipped; or what the reduce command makes of them) and NAME.json (its length in " +
   "frames, the ports, and the log: one entry each time a log point's address executed, " +
   "with the frame counted from the recording's start and the bytes read). pass.json there " +
   "is the pass's state. A recording whose NAME.json says ok is skipped, so a pass that was " +
@@ -465,7 +475,7 @@ server.tool(
     stall_seconds: z.number().int().min(5).max(600).default(30)
       .describe("Give a recording up when no frame has passed for this long (default 30)"),
     reduce: z.array(z.string()).min(1).optional()
-      .describe("A command and its arguments, run on each raw usage map as its recording ends, with '{raw}' replaced by the raw file and '{out}' by out_dir/NAME.ran.tsv, which it writes. The raw file is deleted when it returns, and the pass never has more than one on disk. A recording whose command fails is a failure. Omitted: the raw maps are kept gzipped as NAME.usage.bin.gz"),
+      .describe("A command and its arguments, run on each raw file (the usage maps, then the arm maps) as its recording ends, with '{raw}' replaced by the raw file, '{out}' by out_dir/NAME.ran.tsv and '{arms}' by out_dir/NAME.arms.tsv; it writes the ones it is given, and NAME.json names the arms file when '{arms}' was. The raw file is deleted when it returns, and the pass never has more than one on disk. A recording whose command fails is a failure. Omitted: the raw maps are kept gzipped as NAME.usage.bin.gz"),
     workers: z.number().int().min(0).max(32).default(0)
       .describe("How many worker emulators to start and share the recordings among (default 0: the running bsnes plays them all)"),
     rom: z.string().optional()

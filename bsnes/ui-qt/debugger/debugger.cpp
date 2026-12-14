@@ -306,6 +306,8 @@ void Debugger::modifySystemState(unsigned state) {
     
     memset(SNES::cpu.usage, 0x00, 1 << 24);
     memset(SNES::smp.usage, 0x00, 1 << 16);
+    memset(SNES::cpu.arms, 0x00, 1 << 24);
+    memset(SNES::smp.arms, 0x00, 1 << 16);
     delete[] heldCpuUsage; heldCpuUsage = nullptr;
     delete[] heldSmpUsage; heldSmpUsage = nullptr;
     
@@ -775,6 +777,9 @@ void Debugger::clearUsage() {
   for(unsigned i = 0; i < 1 << 16; i++) heldSmpUsage[i] |= SNES::smp.usage[i];
   memset(SNES::cpu.usage, 0x00, 1 << 24);
   memset(SNES::smp.usage, 0x00, 1 << 16);
+  // the arms are of one run and are in no cached file: nothing of them is held
+  memset(SNES::cpu.arms, 0x00, 1 << 24);
+  memset(SNES::smp.arms, 0x00, 1 << 16);
 }
 
 // update "auto refresh" tool windows

@@ -47,6 +47,15 @@ public:
   };
   uint8 *usage;
   uint8 *cart_usage;
+
+  // Which way each conditional branch went while debugger.record_arms was set, by the bus
+  // address of the branch's opcode. Both bits on a branch that went both ways.
+  enum Arm {
+    ArmTaken    = 0x01,
+    ArmNotTaken = 0x02,
+  };
+  uint8 *arms;
+  bool branch_taken(uint8 opcode);
 #if defined(ALT_CPU_HPP)
   uint8 mmio_read(unsigned addr);
   void mmio_write(unsigned addr, uint8 data);

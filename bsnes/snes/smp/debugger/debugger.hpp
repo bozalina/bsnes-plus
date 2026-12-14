@@ -38,6 +38,15 @@ public:
   uint8 *usage;
   uint16 opcode_pc;
 
+  // Which way each conditional branch went while debugger.record_arms was set, by the address
+  // of the branch's opcode: the eight the flags decide, and BBS, BBC, CBNE and DBNZ, which test
+  // memory. Both bits on a branch that went both ways.
+  enum Arm {
+    ArmTaken    = 0x01,
+    ArmNotTaken = 0x02,
+  };
+  uint8 *arms;
+
   void op_step();
   uint8_t op_readpc();
   uint8 op_read(uint16 addr);

@@ -23,6 +23,8 @@ class Fake {
   playing: string | null = null;
   paused = true;
   sticky = false;
+  arms = false;                     // whether the core records branch arms
+  savedArms: boolean[] = [];        // for each save, whether the arm maps were asked for
   usage = "";                       // what the usage maps hold: the movies played since a clear
   log: { frame: number; pc: string; data: number[] }[] = [];
   points = 0;
@@ -45,9 +47,13 @@ class Fake {
       case "POST /break": this.paused = true; return { paused: true };
       case "POST /usage/clear":
         if (!this.paused) this.ranWhileCleared.push("the game ran on after a clear");
-        this.usage = ""; this.sticky = body?.sticky ?? this.sticky; return { cleared: true };
+        this.usage = ""; this.sticky = body?.sticky ?? this.sticky; this.arms = body?.arms ?? this.arms;
+        return { cleared: true };
       case "POST /usage/sticky": this.sticky = body.on; return { sticky: body.on };
-      case "POST /usage/save": writeFileSync(body.path, `usage of ${this.usage}`); return { saved: body.path };
+      case "POST /usage/arms": this.arms = body.on; return { arms: body.on };
+      case "POST /usage/save":
+        this.savedArms.push(body.arms === true);
+        writeFileSync(body.path, `usage of ${this.usage}`); return { saved: body.path };
       case "POST /movie/play": {
         const spec = this.movies[body.path];
         if (!spec || spec.invalid) throw new Error("bsnes API error 422: Not a valid movie for the loaded cartridge");
@@ -131,7 +137,9 @@ test("each recording is played from a cleared map and leaves its map, its reques
   // in order, for one recording: clear with sticky, empty the log, play, then read the log and save
   const first = fake.calls.indexOf("POST /usage/clear");
   assert.deepEqual(fake.calls.slice(first, first + 3), ["POST /usage/clear", "DELETE /log", "POST /movie/play"]);
-  assert.deepEqual(fake.bodies[first], { sticky: true });
+  assert.deepEqual(fake.bodies[first], { sticky: true, arms: true });
+  // and the save asks for the arm maps after the usage maps
+  assert.deepEqual(fake.savedArms, [true, true]);
   assert.ok(fake.calls.indexOf("GET /log") < fake.calls.indexOf("POST /usage/save"));
 });
 
@@ -142,6 +150,7 @@ test("the pass sets bsnes up once and puts it back when it ends", async () => {
   assert.deepEqual(fake.bodies[fake.calls.indexOf("PUT /sync")], { video: false, audio: false });
   assert.deepEqual(fake.sync, {}, "the configuration's sync is restored");
   assert.equal(fake.sticky, false);
+  assert.equal(fake.arms, false, "the core stops recording arms when the pass ends");
   assert.equal(fake.points, 0);
   const state = read("pass.json");
   assert.equal(state.running, false);
@@ -269,6 +278,37 @@ test("with a reduce command the raw map is reduced as its recording ends and the
   const one = JSON.parse(readFileSync(join(dir, "one.json"), "utf8"));
   assert.equal(one.ran, "one.ran.tsv");
   assert.equal(one.usage, undefined);
+});
+
+test("a reduce command that names {arms} is given the file for the run's arms, and the record names it", async () => {
+  const movies = { "/m/one.bsv": { frames: 100 } };
+  const fake = new Fake(movies);
+  const dir = mkdtempSync(join(tmpdir(), "record-"));
+  const given: string[][] = [];
+  const pass = new Pass(fake.api, { movies: Object.keys(movies), outDir: dir, points: [], fast: true, redo: false, stallMs: 30000,
+                                    reduce: ["reduce", "{raw}", "{out}", "{arms}"] },
+                        { sleep: async () => {}, now: () => 0, run: async argv => {
+                          given.push(argv);
+                          assert.ok(fake.arms, "arms are recorded while the recording plays and until its map is saved");
+                          writeFileSync(argv[2], "ran"); writeFileSync(argv[3], "arms");
+                        } });
+  await pass.run();
+  assert.deepEqual(given, [["reduce", join(dir, "one.usage.bin"), join(dir, "one.ran.tsv"), join(dir, "one.arms.tsv")]]);
+  const one = JSON.parse(readFileSync(join(dir, "one.json"), "utf8"));
+  assert.equal(one.ran, "one.ran.tsv");
+  assert.equal(one.arms, "one.arms.tsv");
+  assert.equal(fake.arms, false);
+});
+
+test("a reduce command that does not name {arms} leaves no arms in the record", async () => {
+  const movies = { "/m/one.bsv": { frames: 100 } };
+  const fake = new Fake(movies);
+  const dir = mkdtempSync(join(tmpdir(), "record-"));
+  const pass = new Pass(fake.api, { movies: Object.keys(movies), outDir: dir, points: [], fast: true, redo: false, stallMs: 30000,
+                                    reduce: ["reduce", "{raw}", "{out}"] },
+                        { sleep: async () => {}, now: () => 0, run: async argv => { writeFileSync(argv[2], "ran"); } });
+  await pass.run();
+  assert.equal(JSON.parse(readFileSync(join(dir, "one.json"), "utf8")).arms, undefined);
 });
 
 test("a recording whose map cannot be reduced fails, and its raw map is still deleted", async () => {

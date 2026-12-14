@@ -82,6 +82,11 @@ public:
   // included. Clear, a write clears the bit, as bsnes-plus always has.
   bool usage_sticky_exec;
 
+  // While set, each CPU records which way every conditional branch it executes goes, in its
+  // `arms` map: ArmTaken and ArmNotTaken on the branch's own address. Off, nothing is read or
+  // written for it.
+  bool record_arms;
+
   enum class StepType : unsigned {
     None, StepToNMI, StepToIRQ, StepToVBlank, StepToHBlank, StepInto, StepOver, StepOut
   } step_type;

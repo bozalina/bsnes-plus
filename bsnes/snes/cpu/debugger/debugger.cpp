@@ -41,6 +41,14 @@ void CPUDebugger::op_irq() {
   }
 }
 
+// Whether one of the eight conditional branches (BPL BMI BVC BVS BCC BCS BNE BEQ) is about to be
+// taken: the flags decide it, and nothing between here and the branch changes them.
+bool CPUDebugger::branch_taken(uint8 opcode) {
+  bool flag = (opcode >> 6) == 0 ? regs.p.n : (opcode >> 6) == 1 ? regs.p.v
+            : (opcode >> 6) == 2 ? regs.p.c : regs.p.z;
+  return flag == (bool)(opcode & 0x20);
+}
+
 void CPUDebugger::op_step() {
   usage[regs.pc] &= ~(UsageFlagM | UsageFlagX);
   usage[regs.pc] |= UsageOpcode | (regs.p.m << 1) | (regs.p.x << 0);
@@ -74,11 +82,7 @@ void CPUDebugger::op_step() {
       // runs every frame.
       uint8 taken = 0;
       uint8 opcode = disassembler_read(regs.pc);
-      if((opcode & 0x1f) == 0x10) {  //BPL BMI BVC BVS BCC BCS BNE BEQ
-        bool flag = (opcode >> 6) == 0 ? regs.p.n : (opcode >> 6) == 1 ? regs.p.v
-                  : (opcode >> 6) == 2 ? regs.p.c : regs.p.z;
-        taken = flag == (bool)(opcode & 0x20);
-      }
+      if((opcode & 0x1f) == 0x10) taken = branch_taken(opcode);  //BPL BMI BVC BVS BCC BCS BNE BEQ
       debugger.breakpoint_test(Debugger::Breakpoint::Source::CPUBus, Debugger::Breakpoint::Mode::Exec, regs.pc, taken);
     }
   }
@@ -102,6 +106,13 @@ void CPUDebugger::op_step() {
     }
 
     hvb_old = hvbjoy();
+  }
+
+  // The arm is recorded here, after every place a step or a breakpoint can pause: the flags
+  // are the ones the branch tests, whatever was done while the emulator was paused.
+  if(debugger.record_arms) {
+    uint8 opcode = disassembler_read(regs.pc);
+    if((opcode & 0x1f) == 0x10) arms[regs.pc] |= branch_taken(opcode) ? ArmTaken : ArmNotTaken;
   }
 
   CPU::op_step();
@@ -205,12 +216,14 @@ void CPUDebugger::mmio_w2180(uint8 data) {
 CPUDebugger::CPUDebugger() {
   usage = new uint8[1 << 24]();
   cart_usage = new uint8[1 << 24]();
+  arms = new uint8[1 << 24]();
   opcode_pc = 0x8000;
 }
 
 CPUDebugger::~CPUDebugger() {
   delete[] usage;
   delete[] cart_usage;
+  delete[] arms;
 }
 
 bool CPUDebugger::property(unsigned id, string &name, string &value) {

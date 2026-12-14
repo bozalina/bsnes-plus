@@ -45,7 +45,27 @@ void SMPDebugger::op_step() {
     }
   }
   
+  // A conditional branch's arm, while arms are recorded. The eight branches the flags decide
+  // are read from the flags, here, after every place a step or a breakpoint can pause. BBS,
+  // BBC, CBNE and DBNZ test memory or count, so their arm is read from where the instruction
+  // left the program counter: the SPC700 takes no interrupt between. A branch of those to the
+  // instruction after it counts as not taken.
+  bool memory_branch = false;
+  uint16 branch_pc = regs.pc, falls_to = 0;
+  if(debugger.record_arms && !regs.wait) {
+    uint8 opcode = (regs.pc >= 0xffc0 && status.iplrom_enabled) ? iplrom[regs.pc & 0x3f] : memory::apuram[regs.pc];
+    if((opcode & 0x1f) == 0x10) {  //BPL BMI BVC BVS BCC BCS BNE BEQ
+      bool flag = (opcode >> 6) == 0 ? regs.p.n : (opcode >> 6) == 1 ? regs.p.v
+                : (opcode >> 6) == 2 ? regs.p.c : regs.p.z;
+      arms[regs.pc] |= flag == (bool)(opcode & 0x20) ? ArmTaken : ArmNotTaken;
+    } else if((opcode & 0x0f) == 0x03 || opcode == 0x2e || opcode == 0xde || opcode == 0x6e || opcode == 0xfe) {
+      memory_branch = true;  //BBS BBC; CBNE dp, CBNE dp+X, DBNZ dp: three bytes. DBNZ Y: two
+      falls_to = regs.pc + (opcode == 0xfe ? 2 : 3);
+    }
+  }
+
   SMP::op_step();
+  if(memory_branch) arms[branch_pc] |= regs.pc == falls_to ? ArmNotTaken : ArmTaken;
   synchronize_cpu();
 }
 
@@ -71,11 +91,13 @@ void SMPDebugger::op_write(uint16 addr, uint8 data) {
 
 SMPDebugger::SMPDebugger() {
   usage = new uint8[1 << 16]();
+  arms = new uint8[1 << 16]();
   opcode_pc = 0xffc0;
 }
 
 SMPDebugger::~SMPDebugger() {
   delete[] usage;
+  delete[] arms;
 }
 
 static string clockdivide(double base, unsigned divide) {

@@ -1012,6 +1012,13 @@ void BsnesApiServer::setupRoutes() {
     // that file still only gains. "sticky" keeps an address's executed bit through a later
     // write to it, so RAM code that is written over still shows in the saved map. It is a flag of the
     // core and stays as set until it is set again, so whoever turns it on turns it off.
+    //
+    // "arms" records which way every conditional branch goes, in a map of its own for each
+    // CPU, beside the usage maps and cleared with them: bit 0 on a branch's address when it
+    // was taken, bit 1 when it was not. On the S-CPU and for the SPC700's eight flag branches
+    // the arm is read from the flags as the branch is about to run; the SPC700's BBS, BBC,
+    // CBNE and DBNZ from where they went. It is a flag of the core too, and POST /usage/arms
+    // sets it alone. A save with "arms" writes the two arm maps after the usage maps.
     _svr->Post("/usage/clear", [this](const httplib::Request& req, httplib::Response& res) {
         if (!requireLoaded(res)) return;
         json body = json::parse(req.body, nullptr, /*allow_exceptions=*/false);
@@ -1019,8 +1026,21 @@ void BsnesApiServer::setupRoutes() {
             debugger->clearUsage();
             if (body.is_object() && body.contains("sticky") && body["sticky"].is_boolean())
                 SNES::debugger.usage_sticky_exec = body["sticky"].get<bool>();
+            if (body.is_object() && body.contains("arms") && body["arms"].is_boolean())
+                SNES::debugger.record_arms = body["arms"].get<bool>();
         }, /*blocking=*/true);
-        sendJson(res, {{"cleared", true}, {"sticky", (bool)SNES::debugger.usage_sticky_exec}});
+        sendJson(res, {{"cleared", true}, {"sticky", (bool)SNES::debugger.usage_sticky_exec},
+                       {"arms", (bool)SNES::debugger.record_arms}});
+    });
+
+    _svr->Post("/usage/arms", [this](const httplib::Request& req, httplib::Response& res) {
+        json body = json::parse(req.body, nullptr, /*allow_exceptions=*/false);
+        if (!body.is_object() || !body.contains("on") || !body["on"].is_boolean()) {
+            sendError(res, 400, "MISSING_PARAM", "'on' (boolean) is required."); return;
+        }
+        bool on = body["on"].get<bool>();
+        dispatch([&]() { SNES::debugger.record_arms = on; }, /*blocking=*/true);
+        sendJson(res, {{"arms", on}});
     });
 
     _svr->Post("/usage/sticky", [this](const httplib::Request& req, httplib::Response& res) {
@@ -1041,18 +1061,22 @@ void BsnesApiServer::setupRoutes() {
             sendError(res, 400, "MISSING_PARAM", "'path' (string) is required."); return;
         }
         std::string path = body["path"].get<std::string>();
+        // with "arms", the S-CPU's and the SPC700's arm maps follow, the same two sizes again
+        bool arms = body.contains("arms") && body["arms"].is_boolean() && body["arms"].get<bool>();
         bool written = false;
         dispatch([&]() {
             FILE* f = fopen(path.c_str(), "wb");
             if (!f) return;
             written = fwrite(SNES::cpu.usage, 1, 1 << 24, f) == (1 << 24)
                    && fwrite(SNES::smp.usage, 1, 1 << 16, f) == (1 << 16);
+            if (arms) written = written && fwrite(SNES::cpu.arms, 1, 1 << 24, f) == (1 << 24)
+                                        && fwrite(SNES::smp.arms, 1, 1 << 16, f) == (1 << 16);
             written = (fclose(f) == 0) && written;
         }, /*blocking=*/true);
         if (!written) {
             sendError(res, 422, "WRITE_FAILED", "Could not write the usage maps to " + path); return;
         }
-        sendJson(res, {{"saved", path}, {"bytes", (1 << 24) + (1 << 16)}});
+        sendJson(res, {{"saved", path}, {"arms", arms}, {"bytes", ((1 << 24) + (1 << 16)) * (arms ? 2 : 1)}});
     });
 
     // ── /logpoints, /log ─────────────────────────────────────────────────────

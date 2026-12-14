@@ -3,12 +3,18 @@
 // For each recording the pass clears the usage maps, plays the recording to its end with
 // nothing to stop it, and writes two files into the output folder, named for the recording:
 //
-//   NAME.usage.bin.gz   the usage maps at the recording's end, gzipped: 16 MB of S-CPU bus,
-//                       then 64 KB of SPC700 memory. The maps are cleared with "sticky" on, so
-//                       a byte that executed keeps its executed bit when it is written later.
-//   NAME.json           { movie, path, ok, frames, seconds, port1, port2, usage, requests },
-//                       where requests is the log the log points gave, each entry's frame
-//                       counted from the recording's start; or { movie, path, ok: false, error }.
+//   what is kept of the usage maps at the recording's end. The raw maps are 16 MB of S-CPU bus,
+//   then 64 KB of SPC700 memory, cleared with "sticky" on, so a byte that executed keeps its
+//   executed bit when it is written later. They are saved to NAME.usage.bin, and then:
+//     with a reduce command   the command is run with {raw} and {out} in its arguments replaced
+//                             by that file and by NAME.ran.tsv, which it writes;
+//     with none               NAME.usage.bin.gz, the raw maps gzipped.
+//   Either way the raw file is deleted at once, and only one emulator at a time is in this step,
+//   so the pass never has more than one raw map on disk and leaves none.
+//
+//   NAME.json   { movie, path, ok, frames, seconds, port1, port2, ran or usage, requests },
+//               where requests is the log the log points gave, each entry's frame counted from
+//               the recording's start; or { movie, path, ok: false, error }.
 //
 // pass.json in the same folder is the pass's state, rewritten after every recording.
 //
@@ -29,6 +35,7 @@
 // the next pass with the server still running.
 import { mkdirSync, readFileSync, writeFileSync, existsSync, unlinkSync, statSync } from "node:fs";
 import { gzipSync } from "node:zlib";
+import { execFile } from "node:child_process";
 import { basename, join } from "node:path";
 
 export type Api = (method: "GET" | "POST" | "PUT" | "DELETE", path: string, body?: unknown) => Promise<any>;
@@ -42,6 +49,7 @@ export interface PassOptions {
   fast: boolean;           // run with the video and audio sync off
   redo: boolean;           // play a recording again though its NAME.json says ok
   stallMs: number;         // give a recording up when no frame has passed for this long
+  reduce?: string[];       // a command and its arguments, run on each raw map before it is deleted
 }
 
 export interface PassState {
@@ -58,7 +66,21 @@ export interface PassState {
   error?: string;          // what ended the pass itself, or one emulator's part in it
 }
 
-export interface Deps { sleep: (ms: number) => Promise<void>; now: () => number }
+export interface Deps {
+  sleep: (ms: number) => Promise<void>;
+  now: () => number;
+  run?: (argv: string[]) => Promise<void>;       // runs the reduce command; rejects when it fails
+}
+
+/** Runs a command to its end; rejects with the end of what it printed when it exits with an error. */
+function runCommand(argv: string[]): Promise<void> {
+  return new Promise((resolve, reject) => {
+    execFile(argv[0], argv.slice(1), { maxBuffer: 1 << 20 }, (error, stdout, stderr) => {
+      if (!error) return resolve();
+      reject(new Error(`${basename(argv[0])} failed: ${(stderr || stdout || error.message).trim().slice(-300)}`));
+    });
+  });
+}
 
 const POLL_MS = 250;
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -78,10 +100,11 @@ export class Pass {
   private finished: Promise<void> | null = null;
   private startedAt = 0;
   private deps: Deps;
+  private mapTurn: Promise<void> = Promise.resolve();   // the emulator whose raw map is on disk
 
   constructor(api: Api | Api[], private options: PassOptions, deps?: Deps) {
     this.apis = Array.isArray(api) ? api : [api];
-    this.deps = deps ?? { sleep: ms => new Promise(r => setTimeout(r, ms)), now: () => Date.now() };
+    this.deps = { run: runCommand, ...(deps ?? { sleep: ms => new Promise(r => setTimeout(r, ms)), now: () => Date.now() }) };
     this.state = { running: false, stopped: false, emulators: this.apis.length, total: options.movies.length, done: 0,
                    skipped: 0, failed: [], playing: [], framesPlayed: 0, seconds: 0 };
   }
@@ -211,13 +234,36 @@ export class Pass {
     // the recording ran out of input; the emulator pauses at the end of that frame
     for (let i = 0; i < 40 && !at.paused; i++) { await this.deps.sleep(POLL_MS / 2); at = await api("GET", "/movie"); }
     const log: { frame: number; pc: string; data: number[] }[] = await api("GET", "/log");
-    const raw = join(options.outDir, `${name}.usage.bin`);
-    await api("POST", "/usage/save", { path: raw });
-    writeFileSync(`${raw}.gz`, gzipSync(readFileSync(raw)));
-    unlinkSync(raw);
+    const kept = await this.keepMap(api, name);
     let bytes = 0;
     try { bytes = statSync(movie).size; } catch { /* a recording the server cannot stat still played */ }
-    return { frames: at.frames as number, bytes, port1: at.port1, port2: at.port2, usage: `${name}.usage.bin.gz`,
+    return { frames: at.frames as number, bytes, port1: at.port1, port2: at.port2, ...kept,
              requests: log.map(e => ({ frame: e.frame - startFrame, pc: e.pc, data: e.data })) };
+  }
+
+  /**
+   * Saves an emulator's usage maps to a raw file, makes what is kept of it, and deletes it.
+   * One emulator at a time: the others wait, so the pass never has two raw maps on disk.
+   */
+  private async keepMap(api: Api, name: string): Promise<{ ran: string } | { usage: string }> {
+    const { options } = this;
+    const turn = this.mapTurn;
+    let done!: () => void;
+    this.mapTurn = new Promise<void>(r => { done = r; });
+    await turn;
+    const raw = join(options.outDir, `${name}.usage.bin`);
+    try {
+      await api("POST", "/usage/save", { path: raw });
+      if (options.reduce) {
+        const out = join(options.outDir, `${name}.ran.tsv`);
+        await this.deps.run!(options.reduce.map(a => (a === "{raw}" ? raw : a === "{out}" ? out : a)));
+        return { ran: `${name}.ran.tsv` };
+      }
+      writeFileSync(`${raw}.gz`, gzipSync(readFileSync(raw)));
+      return { usage: `${name}.usage.bin.gz` };
+    } finally {
+      try { unlinkSync(raw); } catch { /* never written */ }
+      done();
+    }
   }
 }

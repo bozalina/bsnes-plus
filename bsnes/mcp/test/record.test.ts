@@ -226,6 +226,67 @@ test("several emulators share the recordings: each is played once, from the maps
   for (const f of fakes) { assert.equal(f.points, 0); assert.equal(f.sticky, false); assert.deepEqual(f.sync, {}); }
 });
 
+// A reduce command that copies the raw map's text into the reduced file, as a stand-in for a
+// real reducer, and notes how many raw maps the folder held while it ran.
+function reducer(dir: string, seen: number[], fails: (raw: string) => boolean = () => false) {
+  return async (argv: string[]) => {
+    assert.deepEqual(argv.slice(0, 2), ["reduce", "--flag"]);
+    const [raw, out] = argv.slice(2);
+    seen.push(readdirSync(dir).filter(n => n.endsWith(".usage.bin")).length);
+    await new Promise(r => setTimeout(r, 2));                 // long enough for another emulator to finish
+    if (fails(raw)) throw new Error("the reducer exited with 1");
+    writeFileSync(out, `reduced ${readFileSync(raw, "utf8")}`);
+  };
+}
+
+test("with a reduce command the raw map is reduced as its recording ends and then deleted", async () => {
+  const movies = { "/m/one.bsv": { frames: 100 }, "/m/two.bsv": { frames: 100 } };
+  const fake = new Fake(movies);
+  const dir = mkdtempSync(join(tmpdir(), "record-"));
+  const seen: number[] = [];
+  const pass = new Pass(fake.api, { movies: Object.keys(movies), outDir: dir, points: [], fast: true, redo: false, stallMs: 30000,
+                                    reduce: ["reduce", "--flag", "{raw}", "{out}"] },
+                        { sleep: async () => {}, now: () => 0, run: reducer(dir, seen) });
+  await pass.run();
+  assert.equal(pass.state.done, 2);
+  assert.equal(readFileSync(join(dir, "one.ran.tsv"), "utf8"), "reduced usage of /m/one.bsv");
+  assert.equal(readFileSync(join(dir, "two.ran.tsv"), "utf8"), "reduced usage of /m/two.bsv");
+  assert.deepEqual(readdirSync(dir).filter(n => n.includes(".usage.bin")), [], "no raw map is kept, gzipped or not");
+  const one = JSON.parse(readFileSync(join(dir, "one.json"), "utf8"));
+  assert.equal(one.ran, "one.ran.tsv");
+  assert.equal(one.usage, undefined);
+});
+
+test("a recording whose map cannot be reduced fails, and its raw map is still deleted", async () => {
+  const movies = { "/m/one.bsv": { frames: 100 }, "/m/two.bsv": { frames: 100 } };
+  const fake = new Fake(movies);
+  const dir = mkdtempSync(join(tmpdir(), "record-"));
+  const pass = new Pass(fake.api, { movies: Object.keys(movies), outDir: dir, points: [], fast: true, redo: false, stallMs: 30000,
+                                    reduce: ["reduce", "--flag", "{raw}", "{out}"] },
+                        { sleep: async () => {}, now: () => 0, run: reducer(dir, [], raw => raw.includes("one")) });
+  await pass.run();
+  assert.deepEqual(pass.state.failed.map(f => f.movie), ["one.bsv"]);
+  assert.match(pass.state.failed[0].error, /the reducer exited with 1/);
+  assert.equal(pass.state.done, 1);
+  assert.deepEqual(readdirSync(dir).filter(n => n.includes(".usage.bin")), []);
+});
+
+test("several emulators never hold more than one raw map between them", async () => {
+  const movies: Record<string, MovieSpec> = {};
+  for (let i = 0; i < 9; i++) movies[`/m/r${i}.bsv`] = { frames: 100 };       // all end at the same moment
+  const fakes = [new Fake(movies), new Fake(movies), new Fake(movies)];
+  const dir = mkdtempSync(join(tmpdir(), "record-"));
+  const seen: number[] = [];
+  const pass = new Pass(fakes.map(f => f.api), { movies: Object.keys(movies), outDir: dir, points: [], fast: true, redo: false,
+                                                 stallMs: 30000, reduce: ["reduce", "--flag", "{raw}", "{out}"] },
+                        { sleep: async () => {}, now: () => 0, run: reducer(dir, seen) });
+  await pass.run();
+  assert.equal(pass.state.done, 9);
+  assert.deepEqual(seen, Array(9).fill(1), "one raw map on disk each time the reducer ran");
+  for (const path of Object.keys(movies))
+    assert.equal(readFileSync(join(dir, `${outputName(path)}.ran.tsv`), "utf8"), `reduced usage of ${path}`);
+});
+
 test("an emulator that cannot be reached is out, and the others play everything", async () => {
   const movies = { "/m/a.bsv": { frames: 100 }, "/m/b.bsv": { frames: 100 } };
   const good = new Fake(movies);

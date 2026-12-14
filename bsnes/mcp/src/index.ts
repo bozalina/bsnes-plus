@@ -451,6 +451,8 @@ server.tool(
     redo: z.boolean().default(false).describe("Play a recording again though it was played before (default false)"),
     stall_seconds: z.number().int().min(5).max(600).default(30)
       .describe("Give a recording up when no frame has passed for this long (default 30)"),
+    reduce: z.array(z.string()).min(1).optional()
+      .describe("A command and its arguments, run on each raw usage map as its recording ends, with '{raw}' replaced by the raw file and '{out}' by out_dir/NAME.ran.tsv, which it writes. The raw file is deleted when it returns, and the pass never has more than one on disk. A recording whose command fails is a failure. Omitted: the raw maps are kept gzipped as NAME.usage.bin.gz"),
     workers: z.number().int().min(0).max(32).default(0)
       .describe("How many worker emulators to start and share the recordings among (default 0: the running bsnes plays them all)"),
     rom: z.string().optional()
@@ -458,14 +460,14 @@ server.tool(
     base_port: z.number().int().min(1024).max(65000).default(5750)
       .describe("With workers: the debug port of the first; the others follow (default 5750)"),
   },
-  async ({ movies, list, out_dir, log_points, fast, redo, stall_seconds, workers, rom, base_port }) => {
+  async ({ movies, list, out_dir, log_points, fast, redo, stall_seconds, reduce, workers, rom, base_port }) => {
     if (pass && pass.state.running) throw new Error("A pass is already running; see bsnes_record_status.");
     const paths = movies ?? (list ? readFileSync(list, "utf8").split("\n").map(l => l.trim()).filter(Boolean) : []);
     if (!paths.length) throw new Error("No recordings: give movies or list.");
     // read anew for each pass, so the pass's code can change while the server runs
     const stamp = Date.now();
     const record: typeof import("./record.js") = await import(`./record.js?${stamp}`);
-    const options = { movies: paths, outDir: out_dir, points: log_points, fast, redo, stallMs: stall_seconds * 1000 };
+    const options = { movies: paths, outDir: out_dir, points: log_points, fast, redo, stallMs: stall_seconds * 1000, reduce };
     if (workers > 0) {
       if (!rom) throw new Error("With workers, give rom: the ROM each loads a copy of.");
       const bsnesPath = process.env.BSNES_PATH;

@@ -162,6 +162,19 @@ export function manifestPorts(manifest: string, moviePath: string): { port1: str
   return null;
 }
 
+/**
+ * The ports a movie is played on: the ones the call names (`port1+port2`), else the manifest's
+ * for the movie, else a joypad alone. A movie never plays on whatever ports the emulator was
+ * left with: what it reaches depends on them, so a run has to name them.
+ */
+export function playPorts(given: string | undefined, manifest: string | null, moviePath: string): { port1: string; port2: string } {
+  if (given) {
+    const [port1, port2] = given.split("+");
+    return { port1, port2 };
+  }
+  return (manifest !== null ? manifestPorts(manifest, moviePath) : null) ?? { port1: "joypad", port2: "none" };
+}
+
 export interface RunOptions { cpu: Cpu; count: number; lo?: string; hi?: string; over_calls?: boolean }
 export interface RunResult { steps: number; stopped: string; lines: string[]; next: string }
 

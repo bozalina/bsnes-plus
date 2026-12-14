@@ -3,7 +3,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { spawn } from "child_process";
 import { existsSync, readFileSync } from "fs";
-import { StepLog, Recorder, manifestPorts } from "./steplog.js";
+import { StepLog, Recorder, playPorts } from "./steplog.js";
 import type { Pass } from "./record.js";
 
 const BASE_URL = process.env.BSNES_API_URL ?? "http://127.0.0.1:5744";
@@ -367,27 +367,23 @@ server.tool(
   "it plays as recorded only on the controller ports it was recorded with, and a movie " +
   "with its ports is one run: on other ports it is another run, which reaches other " +
   "code. This tool connects the run's devices before it plays: `ports` when given, else " +
-  "the ports the manifest named by BSNES_MOVIE_MANIFEST has for the movie, else the " +
-  "ports as they are. The answer says which ports it played on, and the step log " +
-  "records them. The ports stay as set afterwards.",
+  "the ports the manifest named by BSNES_MOVIE_MANIFEST has for the movie, else a joypad " +
+  "alone ('joypad+none'): never the ports the emulator was left with. The answer says " +
+  "which ports it played on, and the step log records them. The ports stay as set " +
+  "afterwards.",
   {
     path: z.string()
       .describe("Absolute filesystem path to a .bsv movie recorded on the loaded cartridge, e.g. '/home/user/som-20260804-101500.bsv'"),
     wait: z.boolean().default(true)
       .describe("Block until the movie ends or a breakpoint fires (default). false: start it and return"),
     ports: z.string().regex(/^[a-z]+\+[a-z]+$/).optional()
-      .describe("The run's controller ports as 'port1+port2' by device name, e.g. 'joypad+none' or 'joypad+multitap': the setup an index of runs names. Omitted: the manifest's ports for the movie, or the ports as they are"),
+      .describe("The run's controller ports as 'port1+port2' by device name, e.g. 'joypad+none' or 'joypad+multitap': the setup an index of runs names. Omitted: the manifest's ports for the movie, or 'joypad+none' when it has none"),
   },
   async ({ path, wait, ports }) => {
     recorder.forgetMovie();
-    let wanted: { port1: string; port2: string } | null = null;
-    if (ports) {
-      const [port1, port2] = ports.split("+");
-      wanted = { port1, port2 };
-    } else if (process.env.BSNES_MOVIE_MANIFEST && existsSync(process.env.BSNES_MOVIE_MANIFEST)) {
-      wanted = manifestPorts(readFileSync(process.env.BSNES_MOVIE_MANIFEST, "utf8"), path);
-    }
-    if (wanted) await api("PUT", "/ports", wanted);
+    const named = process.env.BSNES_MOVIE_MANIFEST;
+    const manifest = named && existsSync(named) ? readFileSync(named, "utf8") : null;
+    await api("PUT", "/ports", playPorts(ports, manifest, path));
     const answer = await api("POST", "/movie/play", wait ? { path } : { path, wait: false });
     recorder.logMovie("bsnes_play_movie", answer);
     return shown(answer);

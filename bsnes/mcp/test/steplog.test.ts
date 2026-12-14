@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, existsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { canonical, isCall, isReturn, StepLog, Recorder, sessionLogPath, manifestPorts } from "../src/steplog.js";
+import { canonical, isCall, isReturn, StepLog, Recorder, sessionLogPath, manifestPorts, playPorts } from "../src/steplog.js";
 
 // ---- a made-up machine ---------------------------------------------------------------------
 
@@ -286,6 +286,23 @@ test("the ports a recording is played on by default are the manifest's", () => {
   assert.equal(manifestPorts(manifest, "/x/Dropbox/unknown.bsv"), null);
   assert.equal(manifestPorts(manifest, "/x/Dropbox/not listed.bsv"), null);
   assert.deepEqual(manifestPorts(manifest, "/x/gone.bsv"), { port1: "joypad", port2: "none" });
+});
+
+test("a movie plays on the ports the call names, else the manifest's, else a joypad alone", () => {
+  const manifest = "movie\trepro_headers\tport1\tport2\twas\tmissing\n" +
+                   "four pads.bsv\t3\tjoypad\tmultitap\t\t\n" +
+                   "unknown.bsv\t0\t\t\t\t\n";
+  const alone = { port1: "joypad", port2: "none" };
+  // the call's ports come first, whatever the manifest has
+  assert.deepEqual(playPorts("joypad+joypad", manifest, "/x/four pads.bsv"), { port1: "joypad", port2: "joypad" });
+  assert.deepEqual(playPorts("joypad+multitap", null, "/x/unknown.bsv"), { port1: "joypad", port2: "multitap" });
+  // then the manifest's
+  assert.deepEqual(playPorts(undefined, manifest, "/x/four pads.bsv"), { port1: "joypad", port2: "multitap" });
+  // a recording with no setup recorded, one with no row and a server with no manifest: never
+  // the ports the emulator was left with
+  assert.deepEqual(playPorts(undefined, manifest, "/x/unknown.bsv"), alone);
+  assert.deepEqual(playPorts(undefined, manifest, "/x/not listed.bsv"), alone);
+  assert.deepEqual(playPorts(undefined, null, "/x/four pads.bsv"), alone);
 });
 
 test("a movie that ends is a movie_end, and a reset forgets the movie", async () => {

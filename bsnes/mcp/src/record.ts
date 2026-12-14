@@ -12,9 +12,18 @@
 //   Either way the raw file is deleted at once, and only one emulator at a time is in this step,
 //   so the pass never has more than one raw map on disk and leaves none.
 //
-//   NAME.json   { movie, path, ok, frames, seconds, port1, port2, ran or usage, requests },
-//               where requests is the log the log points gave, each entry's frame counted from
-//               the recording's start; or { movie, path, ok: false, error }.
+//   NAME.json   { movie, path, ok, frames, seconds, port1, port2, polls, impossible,
+//               endFramePolls, fullFramePolls, ran or usage, requests }, where port1 and port2
+//               are the devices that were connected, the four after them say how the
+//               recording's answers fitted those devices (GET /movie; Movie in
+//               ui-qt/movie/movie.hpp), and requests is the log the log points gave, each
+//               entry's frame counted from the recording's start; or { movie, path, ok: false,
+//               error }.
+//
+// A recording is a run under a controller setup: it plays as it was recorded only with the
+// devices it was recorded with, and differently with others. A pass connects its ports'
+// devices on every emulator before the first recording and connects each emulator's own
+// again at its end. A second setup is a second pass, into a folder of its own.
 //
 // pass.json in the same folder is the pass's state, rewritten after every recording.
 //
@@ -50,7 +59,13 @@ export interface PassOptions {
   redo: boolean;           // play a recording again though its NAME.json says ok
   stallMs: number;         // give a recording up when no frame has passed for this long
   reduce?: string[];       // a command and its arguments, run on each raw map before it is deleted
+  // The devices to connect for the pass, by the debug API's names ("joypad", "multitap",
+  // "none"). Not given here, they are read from setup.json in the output folder if it is
+  // there; with neither, each emulator's ports are left as they are.
+  ports?: Ports;
 }
+
+export interface Ports { port1?: string; port2?: string }
 
 export interface PassState {
   running: boolean;
@@ -155,7 +170,13 @@ export class Pass {
   /** One emulator's part: set it up, play recordings until none is left, put it back. */
   private async drive(api: Api): Promise<void> {
     const { options, state } = this;
+    let found: Ports | null = null;       // the emulator's own ports, when the pass changed them
     try {
+      const ports = this.ports();
+      if (ports) {
+        found = await api("GET", "/ports");
+        await api("PUT", "/ports", ports);
+      }
       await api("DELETE", "/breakpoints");
       await api("DELETE", "/logpoints");
       for (const point of options.points) await api("POST", "/logpoints", point);
@@ -190,10 +211,21 @@ export class Pass {
     } finally {
       // put the emulator back as it was found, whatever ended its part
       for (const [method, path, body] of [["POST", "/usage/sticky", { on: false }], ["DELETE", "/logpoints", undefined],
-                                          ...(options.fast ? [["PUT", "/sync", {}]] : [])] as [any, string, unknown][]) {
+                                          ...(options.fast ? [["PUT", "/sync", {}]] : []),
+                                          ...(found ? [["PUT", "/ports", { port1: found.port1, port2: found.port2 }]] : []),
+                                         ] as [any, string, unknown][]) {
         try { await api(method, path, body); } catch (e) { state.error ??= message(e); }
       }
     }
+  }
+
+  /** The ports of the pass: its option, or else what setup.json in the output folder says. */
+  private ports(): Ports | null {
+    if (this.options.ports) return this.options.ports;
+    const file = join(this.options.outDir, "setup.json");
+    if (!existsSync(file)) return null;
+    const { port1, port2 } = JSON.parse(readFileSync(file, "utf8"));
+    return { port1, port2 };
   }
 
   private playedBefore(record: string): boolean {
@@ -237,7 +269,9 @@ export class Pass {
     const kept = await this.keepMap(api, name);
     let bytes = 0;
     try { bytes = statSync(movie).size; } catch { /* a recording the server cannot stat still played */ }
-    return { frames: at.frames as number, bytes, port1: at.port1, port2: at.port2, ...kept,
+    return { frames: at.frames as number, bytes, port1: at.port1, port2: at.port2,
+             polls: at.polls, impossible: at.impossible, endFramePolls: at.endFramePolls, fullFramePolls: at.fullFramePolls,
+             ...kept,
              requests: log.map(e => ({ frame: e.frame - startFrame, pc: e.pc, data: e.data })) };
   }
 

@@ -37,12 +37,15 @@
 //   movie, frame
 //               the movie last played through this server, and the frames since it began. Absent when
 //               no movie has been played since the last reset, power cycle or cartridge or state load.
+//   ports       with a movie: the devices on the two controller ports when it was started, as
+//               `joypad+multitap`. A movie and its ports are one run: the same movie on other ports
+//               plays out differently. Absent when bsnes did not say.
 //   frame_total frames since bsnes started
 //
 // Addresses are as the emulator gives them: an S-CPU address may be a mirror ($00:8000 for $C0:8000).
 // canonical() below maps one to the address a listing uses.
 import { appendFileSync, existsSync, mkdirSync, openSync, readSync, closeSync, fstatSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 export type Cpu = "cpu" | "smp";
 export type Api = (method: "GET" | "POST" | "PUT" | "DELETE", path: string, body?: unknown) => Promise<any>;
@@ -141,12 +144,30 @@ function cpuOfStop(answer: any): Cpu {
   return "cpu";
 }
 
+/**
+ * The ports a recording was made with, from a manifest's text: a table with a header row whose
+ * columns include `movie` (a file name), `port1` and `port2` (devices by the debug API's
+ * names), separated by tabs. Null when the recording has no row or its row names no ports.
+ */
+export function manifestPorts(manifest: string, moviePath: string): { port1: string; port2: string } | null {
+  const lines = manifest.split("\n");
+  const header = lines[0].split("\t");
+  const [movie, one, two] = ["movie", "port1", "port2"].map(name => header.indexOf(name));
+  if (movie < 0 || one < 0 || two < 0) return null;
+  const name = basename(moviePath);
+  for (const line of lines.slice(1)) {
+    const cells = line.split("\t");
+    if (cells[movie] === name) return cells[one] && cells[two] ? { port1: cells[one], port2: cells[two] } : null;
+  }
+  return null;
+}
+
 export interface RunOptions { cpu: Cpu; count: number; lo?: string; hi?: string; over_calls?: boolean }
 export interface RunResult { steps: number; stopped: string; lines: string[]; next: string }
 
 /** Turns answers of the debug API into log records, and makes the stepping calls that need two. */
 export class Recorder {
-  private movie: { path: string; startFrame: number } | null = null;
+  private movie: { path: string; startFrame: number; ports?: string } | null = null;
   private expectStop = true;                       // the emulator may have moved since the last record
   private last: Partial<Record<Cpu, string>> = {};
 
@@ -164,7 +185,11 @@ export class Recorder {
       : { next: answer?.smpOpcodeAddr ?? answer?.smp?.registers?.pc, next_line: answer?.smpDisasm, next_regs: answer?.smp?.registers };
     if (answer?.breakpoint) out.breakpoint = answer.breakpoint;
     if (typeof answer?.frame === "number") {
-      if (this.movie) { out.movie = this.movie.path; out.frame = answer.frame - this.movie.startFrame; }
+      if (this.movie) {
+        out.movie = this.movie.path;
+        out.frame = answer.frame - this.movie.startFrame;
+        if (this.movie.ports) out.ports = this.movie.ports;
+      }
       out.frame_total = answer.frame;
     }
     return out;
@@ -219,6 +244,7 @@ export class Recorder {
   logMovie(tool: string, answer: any): void {
     if (typeof answer?.played !== "string") return;
     this.movie = { path: answer.played, startFrame: typeof answer.startFrame === "number" ? answer.startFrame : 0 };
+    if (typeof answer.port1 === "string" && typeof answer.port2 === "string") this.movie.ports = `${answer.port1}+${answer.port2}`;
     if (!answer.opcodeAddr) return;
     const cpu = answer.stopped === "breakpoint" ? cpuOfStop(answer) : "cpu";
     this.write(cpu, { tool, kind: answer.stopped === "breakpoint" ? "movie_stop" : "movie_end", cpu, event: answer.breakEvent,

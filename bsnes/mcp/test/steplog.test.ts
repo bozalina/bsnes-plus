@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, existsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { canonical, isCall, isReturn, StepLog, Recorder, sessionLogPath } from "../src/steplog.js";
+import { canonical, isCall, isReturn, StepLog, Recorder, sessionLogPath, manifestPorts } from "../src/steplog.js";
 
 // ---- a made-up machine ---------------------------------------------------------------------
 
@@ -256,6 +256,36 @@ test("a movie's stop names the movie and the frame within it; later records keep
   assert.ok(!("pc" in stop));
   assert.equal(step.movie, "/m/forging weapons.bsv");
   assert.equal(step.frame, 601);
+});
+
+test("a record of a movie's run names the ports it was played on", async () => {
+  const { rec, fake, records } = setup();
+  rec.logMovie("bsnes_play_movie", { ...fake.breakResult("BreakpointHit"), played: "/m/a.bsv", stopped: "breakpoint", startFrame: 400,
+                                     port1: "joypad", port2: "multitap" });
+  await rec.stepped("bsnes_step_into", "step", "cpu", "/step/into");
+  rec.forgetMovie();
+  await rec.stepped("bsnes_step_into", "step", "cpu", "/step/into");
+  const [stop, step, later] = records();
+  assert.equal(stop.ports, "joypad+multitap");
+  assert.equal(step.ports, "joypad+multitap");
+  assert.ok(!("ports" in later), "with no movie playing a record names no run");
+});
+
+test("a movie played by a bsnes that does not say its ports is logged without them", async () => {
+  const { rec, fake, records } = setup();
+  rec.logMovie("bsnes_play_movie", { ...fake.breakResult("None"), played: "/m/a.bsv", stopped: "completed", startFrame: 990 });
+  assert.ok(!("ports" in records()[0]));
+});
+
+test("the ports a recording is played on by default are the manifest's", () => {
+  const manifest = "movie\trepro_headers\tport1\tport2\twas\tmissing\n" +
+                   "four pads.bsv\t3\tjoypad\tmultitap\t\t\n" +
+                   "unknown.bsv\t0\t\t\t\t\n" +
+                   "gone.bsv\t1\tjoypad\tnone\t\t1\n";
+  assert.deepEqual(manifestPorts(manifest, "/x/Dropbox/four pads.bsv"), { port1: "joypad", port2: "multitap" });
+  assert.equal(manifestPorts(manifest, "/x/Dropbox/unknown.bsv"), null);
+  assert.equal(manifestPorts(manifest, "/x/Dropbox/not listed.bsv"), null);
+  assert.deepEqual(manifestPorts(manifest, "/x/gone.bsv"), { port1: "joypad", port2: "none" });
 });
 
 test("a movie that ends is a movie_end, and a reset forgets the movie", async () => {

@@ -2,8 +2,8 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { spawn } from "child_process";
-import { readFileSync } from "fs";
-import { StepLog, Recorder } from "./steplog.js";
+import { existsSync, readFileSync } from "fs";
+import { StepLog, Recorder, manifestPorts } from "./steplog.js";
 import type { Pass } from "./record.js";
 
 const BASE_URL = process.env.BSNES_API_URL ?? "http://127.0.0.1:5744";
@@ -362,15 +362,32 @@ server.tool(
   "blocks for roughly the movie's length, and bsnes gives a blocking call up after ten " +
   "minutes. With wait=false the call returns at once and the movie plays on: " +
   "bsnes_movie_status says how far it is, and it ends paused as always. Requires a " +
-  "loaded cartridge with power on that supports save states.",
+  "loaded cartridge with power on that supports save states. A movie holds only the " +
+  "answers to the game's controller reads, in order, and nothing about the devices, so " +
+  "it plays as recorded only on the controller ports it was recorded with, and a movie " +
+  "with its ports is one run: on other ports it is another run, which reaches other " +
+  "code. This tool connects the run's devices before it plays: `ports` when given, else " +
+  "the ports the manifest named by BSNES_MOVIE_MANIFEST has for the movie, else the " +
+  "ports as they are. The answer says which ports it played on, and the step log " +
+  "records them. The ports stay as set afterwards.",
   {
     path: z.string()
       .describe("Absolute filesystem path to a .bsv movie recorded on the loaded cartridge, e.g. '/home/user/som-20260804-101500.bsv'"),
     wait: z.boolean().default(true)
       .describe("Block until the movie ends or a breakpoint fires (default). false: start it and return"),
+    ports: z.string().regex(/^[a-z]+\+[a-z]+$/).optional()
+      .describe("The run's controller ports as 'port1+port2' by device name, e.g. 'joypad+none' or 'joypad+multitap': the setup an index of runs names. Omitted: the manifest's ports for the movie, or the ports as they are"),
   },
-  async ({ path, wait }) => {
+  async ({ path, wait, ports }) => {
     recorder.forgetMovie();
+    let wanted: { port1: string; port2: string } | null = null;
+    if (ports) {
+      const [port1, port2] = ports.split("+");
+      wanted = { port1, port2 };
+    } else if (process.env.BSNES_MOVIE_MANIFEST && existsSync(process.env.BSNES_MOVIE_MANIFEST)) {
+      wanted = manifestPorts(readFileSync(process.env.BSNES_MOVIE_MANIFEST, "utf8"), path);
+    }
+    if (wanted) await api("PUT", "/ports", wanted);
     const answer = await api("POST", "/movie/play", wait ? { path } : { path, wait: false });
     recorder.logMovie("bsnes_play_movie", answer);
     return shown(answer);
@@ -459,15 +476,19 @@ server.tool(
       .describe("With workers: the absolute path of the ROM each loads a copy of, e.g. the built ROM"),
     base_port: z.number().int().min(1024).max(65000).default(5750)
       .describe("With workers: the debug port of the first; the others follow (default 5750)"),
+    ports: z.string().regex(/^[a-z]+\+[a-z]+$/).optional()
+      .describe("The controller ports of every run of the pass, as 'port1+port2' by device name, e.g. 'joypad+multitap'. Each emulator's own ports are connected again when the pass ends. Omitted: what out_dir/setup.json says ({\"port1\": ..., \"port2\": ...}), or the ports as they are"),
   },
-  async ({ movies, list, out_dir, log_points, fast, redo, stall_seconds, reduce, workers, rom, base_port }) => {
+  async ({ movies, list, out_dir, log_points, fast, redo, stall_seconds, reduce, workers, rom, base_port, ports }) => {
     if (pass && pass.state.running) throw new Error("A pass is already running; see bsnes_record_status.");
     const paths = movies ?? (list ? readFileSync(list, "utf8").split("\n").map(l => l.trim()).filter(Boolean) : []);
     if (!paths.length) throw new Error("No recordings: give movies or list.");
     // read anew for each pass, so the pass's code can change while the server runs
     const stamp = Date.now();
     const record: typeof import("./record.js") = await import(`./record.js?${stamp}`);
-    const options = { movies: paths, outDir: out_dir, points: log_points, fast, redo, stallMs: stall_seconds * 1000, reduce };
+    const [port1, port2] = ports ? ports.split("+") : [];
+    const options = { movies: paths, outDir: out_dir, points: log_points, fast, redo, stallMs: stall_seconds * 1000, reduce,
+                      ports: ports ? { port1, port2 } : undefined };
     if (workers > 0) {
       if (!rom) throw new Error("With workers, give rom: the ROM each loads a copy of.");
       const bsnesPath = process.env.BSNES_PATH;

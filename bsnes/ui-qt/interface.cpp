@@ -57,6 +57,7 @@ void Interface::video_refresh(const uint16_t *data, unsigned width, unsigned hei
   }
 
   state.frame();
+  movie.frame();
   framesTotal++;
 
   //frame counter

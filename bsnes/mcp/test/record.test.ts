@@ -27,6 +27,8 @@ class Fake {
   log: { frame: number; pc: string; data: number[] }[] = [];
   points = 0;
   sync: unknown = "config";
+  ports = { port1: "joypad", port2: "none" };
+  portsSet: { port1: string; port2: string }[] = [];
   constructor(public movies: Record<string, MovieSpec>, public step = 40) {}
 
   api = async (method: string, path: string, body?: any): Promise<any> => {
@@ -63,8 +65,13 @@ class Fake {
           if (now >= spec.frames) { this.playing = null; this.paused = true; }
         }
         return { playing: this.playing !== null, path: this.playing ?? "", startFrame: this.start, frame: this.frame,
-                 frames: this.frame - this.start, paused: this.paused, port1: 2, port2: 0 };
+                 frames: this.frame - this.start, paused: this.paused, ...this.ports,
+                 // a recording played with a multitap it was not made with has answers on buttons no pad has
+                 polls: (this.frame - this.start) * 16, impossible: this.ports.port2 === "multitap" ? 7 : 0,
+                 endFramePolls: 16, fullFramePolls: 16 };
       }
+      case "GET /ports": return { ...this.ports };
+      case "PUT /ports": this.ports = { ...this.ports, ...body }; this.portsSet.push({ ...this.ports }); return { ...this.ports };
       case "GET /status": return { paused: this.paused, breakEvent: "BreakpointHit", opcodeAddr: "C01234" };
     }
     throw new Error(`the fake has no ${method} ${path}`);
@@ -108,7 +115,10 @@ test("each recording is played from a cleared map and leaves its map, its reques
   assert.equal(one.ok, true);
   assert.equal(one.movie, "one.bsv");
   assert.equal(one.frames, 100);
-  assert.deepEqual([one.port1, one.port2], [2, 0]);
+  assert.deepEqual([one.port1, one.port2], ["joypad", "none"]);
+  // how the recording's answers fitted the devices
+  assert.deepEqual([one.polls, one.impossible, one.endFramePolls, one.fullFramePolls], [1600, 0, 16, 16]);
+  assert.deepEqual(fake.portsSet, [], "with no setup given the ports are left as they are");
   // a request's frame is counted from the recording's start
   assert.deepEqual(one.requests, [{ frame: 10, pc: "C30177", data: [1, 7, 0, 255] }, { frame: 90, pc: "C30177", data: [2, 3, 0, 0] }]);
   assert.deepEqual(read("two.json").requests, []);
@@ -285,6 +295,36 @@ test("several emulators never hold more than one raw map between them", async ()
   assert.deepEqual(seen, Array(9).fill(1), "one raw map on disk each time the reducer ran");
   for (const path of Object.keys(movies))
     assert.equal(readFileSync(join(dir, `${outputName(path)}.ran.tsv`), "utf8"), `reduced usage of ${path}`);
+});
+
+test("a pass given ports plays every recording on them and puts each emulator's own back", async () => {
+  const movies = { "/m/one.bsv": { frames: 100 }, "/m/two.bsv": { frames: 100 } };
+  const fakes = [new Fake(movies), new Fake(movies)];
+  fakes[1].ports = { port1: "joypad", port2: "joypad" };            // as this emulator was found
+  const dir = mkdtempSync(join(tmpdir(), "record-"));
+  const pass = new Pass(fakes.map(f => f.api), { movies: Object.keys(movies), outDir: dir, points: [], fast: true, redo: false,
+                                                 stallMs: 30000, ports: { port1: "joypad", port2: "multitap" } },
+                        { sleep: async () => {}, now: () => 0 });
+  await pass.run();
+  assert.equal(pass.state.done, 2);
+  for (const name of ["one", "two"]) {
+    const run = JSON.parse(readFileSync(join(dir, `${name}.json`), "utf8"));
+    assert.deepEqual([run.port1, run.port2, run.impossible], ["joypad", "multitap", 7]);
+  }
+  assert.deepEqual(fakes[0].portsSet, [{ port1: "joypad", port2: "multitap" }, { port1: "joypad", port2: "none" }]);
+  assert.deepEqual(fakes[1].ports, { port1: "joypad", port2: "joypad" });
+});
+
+test("the ports of a pass can be given by a setup.json in the output folder", async () => {
+  const movies = { "/m/one.bsv": { frames: 100 } };
+  const fake = new Fake(movies);
+  const dir = mkdtempSync(join(tmpdir(), "record-"));
+  writeFileSync(join(dir, "setup.json"), JSON.stringify({ port1: "joypad", port2: "multitap" }));
+  const pass = new Pass(fake.api, { movies: Object.keys(movies), outDir: dir, points: [], fast: true, redo: false, stallMs: 30000 },
+                        { sleep: async () => {}, now: () => 0 });
+  await pass.run();
+  assert.equal(JSON.parse(readFileSync(join(dir, "one.json"), "utf8")).port2, "multitap");
+  assert.deepEqual(fake.ports, { port1: "joypad", port2: "none" });
 });
 
 test("an emulator that cannot be reached is out, and the others play everything", async () => {

@@ -26,6 +26,25 @@ static std::string hexStr(uint32_t val, int width) {
     return ss.str();
 }
 
+// The devices a controller port can hold, by the names the API gives and takes.
+static const char* const deviceNames[] = {
+    "none", "joypad", "multitap", "mouse", "superscope", "justifier", "justifiers",
+    "sgbcommander", "nttdatakeypad",
+};
+
+static std::string deviceName(SNES::Input::Device device) {
+    unsigned n = (unsigned)device;
+    return n < sizeof(deviceNames) / sizeof(*deviceNames) ? deviceNames[n] : "unknown";
+}
+
+// False when the name is no device's.
+static bool deviceNamed(const std::string& name, SNES::Input::Device& out) {
+    for (unsigned n = 0; n < sizeof(deviceNames) / sizeof(*deviceNames); ++n) {
+        if (name == deviceNames[n]) { out = (SNES::Input::Device)n; return true; }
+    }
+    return false;
+}
+
 // The Diz header comment attached to a CPU address in the loaded symbol file's
 // [comments] section, or "" if none. Surfaced on disassemble/break/step so a
 // function's header is visible the moment the PC lands on its entry — turning a
@@ -830,7 +849,9 @@ void BsnesApiServer::setupRoutes() {
         // is; it ends as it always does, paused at the end of its last frame. The way to play
         // a long recording with no request held open.
         if (body.contains("wait") && body["wait"].is_boolean() && !body["wait"].get<bool>()) {
-            sendJson(res, {{"played", path}, {"playing", true}, {"startFrame", startFrame}});
+            sendJson(res, {{"played", path}, {"playing", true}, {"startFrame", startFrame},
+                           {"port1", deviceName(SNES::config().controller_port1)},
+                           {"port2", deviceName(SNES::config().controller_port2)}});
             return;
         }
 
@@ -884,6 +905,8 @@ void BsnesApiServer::setupRoutes() {
             breakResult["played"]     = path;
             breakResult["stopped"]    = "breakpoint";
             breakResult["startFrame"] = startFrame;
+            breakResult["port1"]      = deviceName(SNES::config().controller_port1);
+            breakResult["port2"]      = deviceName(SNES::config().controller_port2);
             sendJson(res, breakResult);
             return;
         }
@@ -899,6 +922,8 @@ void BsnesApiServer::setupRoutes() {
         endResult["played"]     = path;
         endResult["stopped"]    = "completed";
         endResult["startFrame"] = startFrame;
+        endResult["port1"]      = deviceName(SNES::config().controller_port1);
+        endResult["port2"]      = deviceName(SNES::config().controller_port2);
         sendJson(res, endResult);
     });
 
@@ -916,8 +941,13 @@ void BsnesApiServer::setupRoutes() {
                 {"frame",      (unsigned long long)interface.framesTotal},
                 {"frames",     (unsigned long long)(interface.framesTotal - _movieStartFrame)},
                 {"paused",     (bool)application.debug},
-                {"port1",      (unsigned)config().input.port1},
-                {"port2",      (unsigned)config().input.port2},
+                {"port1",      deviceName(SNES::config().controller_port1)},
+                {"port2",      deviceName(SNES::config().controller_port2)},
+                // how the playback fits the devices: see Movie in ui-qt/movie/movie.hpp
+                {"polls",          movie.polls},
+                {"impossible",     movie.impossible},
+                {"endFramePolls",  movie.endFramePolls},
+                {"fullFramePolls", movie.fullFramePolls},
             };
         }, /*blocking=*/true);
         sendJson(res, result);
@@ -930,6 +960,51 @@ void BsnesApiServer::setupRoutes() {
             application.debugrun = false;
         }, /*blocking=*/true);
         sendJson(res, {{"playing", false}});
+    });
+
+    // ── GET /ports, PUT /ports ───────────────────────────────────────────────
+    // The devices connected to the two controller ports, by name. A movie holds only the
+    // answers to the core's polls, so it plays as it was recorded only with the devices it
+    // was recorded with: set them before playing it. PUT takes port1 and port2, either or
+    // both; it changes the core's configuration, which bsnes writes to its file when it
+    // exits, so whoever changes a port for a run puts it back.
+    _svr->Get("/ports", [this](const httplib::Request&, httplib::Response& res) {
+        json result;
+        dispatch([&]() {
+            result = {{"port1", deviceName(SNES::config().controller_port1)},
+                      {"port2", deviceName(SNES::config().controller_port2)}};
+        }, /*blocking=*/true);
+        sendJson(res, result);
+    });
+
+    _svr->Put("/ports", [this](const httplib::Request& req, httplib::Response& res) {
+        json body = json::parse(req.body, nullptr, /*allow_exceptions=*/false);
+        SNES::Input::Device one, two;
+        bool setOne = false, setTwo = false;
+        if (body.is_object() && body.contains("port1")) {
+            if (!body["port1"].is_string() || !deviceNamed(body["port1"].get<std::string>(), one)) {
+                sendError(res, 400, "INVALID_PARAM", "'port1' is not a device's name."); return;
+            }
+            setOne = true;
+        }
+        if (body.is_object() && body.contains("port2")) {
+            if (!body["port2"].is_string() || !deviceNamed(body["port2"].get<std::string>(), two)) {
+                sendError(res, 400, "INVALID_PARAM", "'port2' is not a device's name."); return;
+            }
+            setTwo = true;
+        }
+        json result;
+        dispatch([&]() {
+            if (setOne) SNES::config().controller_port1 = one;
+            if (setTwo) SNES::config().controller_port2 = two;
+            if (setOne || setTwo) {
+                SNES::input.port_set_device(0, SNES::config().controller_port1);
+                SNES::input.port_set_device(1, SNES::config().controller_port2);
+            }
+            result = {{"port1", deviceName(SNES::config().controller_port1)},
+                      {"port2", deviceName(SNES::config().controller_port2)}};
+        }, /*blocking=*/true);
+        sendJson(res, result);
     });
 
     // ── POST /usage/clear, POST /usage/save, POST /usage/sticky ──────────────

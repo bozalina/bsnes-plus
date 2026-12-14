@@ -36,6 +36,8 @@ void Movie::play(const string &filename) {
     serializer state(data, size);
     if(!SNES::system.unserialize(state)) goto corrupt;
 
+    polls = impossible = 0;
+    framePolls = lastFramePolls = endFramePolls = fullFramePolls = 0;
     Movie::state = Playback;
     mainWindow->syncUi();
     utility.showMessage("Playback started.");
@@ -112,6 +114,19 @@ int16_t Movie::read() {
   }
 
   return result;
+}
+
+// Called for each answer a playback gives, after read(): `state` is Inactive when that answer
+// was the movie's last.
+void Movie::polled(SNES::Input::Device device, unsigned id, int16_t value) {
+  polls++;
+  framePolls++;
+  bool pad = device == SNES::Input::Device::Joypad || device == SNES::Input::Device::Multitap;
+  if(pad && id >= 12 && value) impossible++;
+  if(state == Inactive) {
+    endFramePolls = framePolls;
+    fullFramePolls = lastFramePolls;
+  }
 }
 
 void Movie::write(int16_t value) {

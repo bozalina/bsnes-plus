@@ -12,7 +12,11 @@ import { canonical, isCall, isReturn, StepLog, Recorder, sessionLogPath, manifes
 
 // ---- a made-up machine ---------------------------------------------------------------------
 
-type Ins = { bytes: number[]; text: string; next: (m: Fake) => number; comment?: string };
+// mem: what the instruction reads and writes, as the debug API gives it; memPc: the instruction the
+// API says those accesses are of, when it is not this one (a step over a call ends on the callee's
+// return, and the accesses are the return's)
+type Access = { read?: string; write?: string; value: string };
+type Ins = { bytes: number[]; text: string; next: (m: Fake) => number; comment?: string; mem?: Access[]; memPc?: number };
 
 /** One CPU of the fake machine: a program by address, a program counter, a frame count. */
 class Fake {
@@ -21,6 +25,10 @@ class Fake {
   frame = 1000;
   calls: string[] = [];
   breakNext: string | null = null;      // the next step ends with this break event instead
+  access: { pc: string; accesses: Access[]; overflow?: boolean } | null = null;     // null: a bsnes that gives none
+  smpAccess: { pc: string; accesses: Access[] } | null = null;
+  givesAccess = true;
+  overflow = false;                      // the next step made more accesses than bsnes keeps
   constructor(public program: Map<number, Ins>, start: number, public smpProgram = new Map<number, Ins>(), public smpPc = 0x0200) {
     this.pc = start;
   }
@@ -44,7 +52,9 @@ class Fake {
   breakResult(event: string) {
     return { paused: true, breakEvent: event, breakpointHit: 0, opcodeAddr: this.hex(this.pc, 6), disasm: this.line(this.pc),
              cpu: this.regs(), smp: this.smpRegs(), smpOpcodeAddr: this.hex(this.smpPc, 4), smpDisasm: this.smpLine(this.smpPc),
-             frame: this.frame };
+             frame: this.frame,
+             ...(this.givesAccess && this.access ? { access: this.access } : {}),
+             ...(this.givesAccess && this.smpAccess ? { smpAccess: this.smpAccess } : {}) };
   }
   api = async (method: string, path: string, _body?: unknown): Promise<any> => {
     this.calls.push(`${method} ${path}`);
@@ -57,11 +67,14 @@ class Fake {
       case "GET /smp/disassemble": return { addr: this.hex(this.smpPc, 4), bytes: sins!.bytes, text: this.smpLine(this.smpPc) };
       case "GET /smp/registers": return this.smpRegs();
       case "POST /step/into": case "POST /step/over": case "POST /step/out": case "POST /step/vblank": {
+        this.access = { pc: this.hex(ins!.memPc ?? this.pc, 6), accesses: ins!.mem ?? [],
+                        ...(this.overflow ? { overflow: true } : {}) };
         this.pc = ins!.next(this); this.frame += 1;
         const event = this.breakNext ?? "CPUStep"; this.breakNext = null;
         return this.breakResult(event);
       }
       case "POST /smp/step/into": case "POST /smp/step/over": {
+        this.smpAccess = { pc: this.hex(sins!.memPc ?? this.smpPc, 4), accesses: sins!.mem ?? [] };
         this.smpPc = sins!.next(this);
         return this.breakResult("SMPStep");
       }
@@ -209,6 +222,69 @@ test("a single step says what executed, the registers before it, and where execu
   assert.equal(r.next_regs.pc, "008001");
   assert.equal(r.frame_total, 1001);
   assert.ok(!("movie" in r));
+});
+
+test("a single step records what its instruction read and wrote, a byte at a time, as bsnes gave it", async () => {
+  const { rec, fake, records } = setup();
+  const mem = [{ read: "000012", value: "34" }, { read: "000013", value: "12" }, { write: "7E2000", value: "35" }];
+  fake.program.get(0x008000)!.mem = mem;
+  await rec.stepped("bsnes_step_into", "step", "cpu", "/step/into");
+  await rec.stepped("bsnes_step_into", "step", "cpu", "/step/into");
+  const [first, second] = records();
+  assert.deepEqual(first.mem, mem);
+  assert.deepEqual(second.mem, []);                     // an instruction that touches no memory
+  assert.ok(!("mem_overflow" in first));
+});
+
+test("a step whose accesses are another instruction's, as a step over a call's are the return's, records none", async () => {
+  const { rec, fake, records } = setup();
+  fake.pc = 0x008007;
+  fake.program.get(0x008007)!.memPc = 0x009000;
+  fake.program.get(0x008007)!.mem = [{ read: "0001F3", value: "09" }];
+  await rec.stepped("bsnes_step_over", "step_over", "cpu", "/step/over");
+  assert.ok(!("mem" in records()[0]));
+});
+
+test("a step over an instruction that is no call records its accesses", async () => {
+  const { rec, fake, records } = setup();
+  fake.program.get(0x008000)!.mem = [{ write: "000100", value: "40" }];
+  await rec.stepped("bsnes_step_over", "step_over", "cpu", "/step/over");
+  assert.deepEqual(records()[0].mem, [{ write: "000100", value: "40" }]);
+});
+
+test("a bsnes that gives no accesses is logged as before, with no mem", async () => {
+  const { rec, fake, records } = setup();
+  fake.givesAccess = false;
+  fake.program.get(0x008000)!.mem = [{ read: "000012", value: "34" }];
+  await rec.stepped("bsnes_step_into", "step", "cpu", "/step/into");
+  assert.ok(!("mem" in records()[0]));
+});
+
+test("an instruction that made more accesses than bsnes keeps is marked", async () => {
+  const { rec, fake, records } = setup();
+  fake.program.get(0x008000)!.mem = [{ read: "000012", value: "34" }];
+  fake.overflow = true;
+  await rec.stepped("bsnes_step_into", "step", "cpu", "/step/into");
+  assert.equal(records()[0].mem_overflow, true);
+});
+
+test("an SPC700 step records the SPC700's accesses, and a run's steps record theirs", async () => {
+  const { rec, fake, records } = setup();
+  fake.smpProgram.get(0x0200)!.mem = [{ read: "00F4", value: "01" }];
+  fake.program.get(0x008001)!.mem = [{ write: "7E0010", value: "01" }];
+  await rec.stepped("bsnes_smp_step_into", "step", "smp", "/smp/step/into");
+  await rec.stepRun("bsnes_step_run", { cpu: "cpu", count: 50 });
+  const r = records();
+  assert.deepEqual(r[0].mem, [{ read: "00F4", value: "01" }]);
+  assert.deepEqual(r.slice(1).map(x => x.mem), [[], [{ write: "7E0010", value: "01" }], []]);
+});
+
+test("a run's line for a step shows what the step read and wrote", async () => {
+  const { rec, fake } = setup();
+  fake.program.get(0x008001)!.mem = [{ read: "000012", value: "34" }, { write: "7E0010", value: "01" }];
+  const run = await rec.stepRun("bsnes_step_run", { cpu: "cpu", count: 2 });
+  assert.match(run.lines[0], / -> 008001$/);
+  assert.match(run.lines[1], / -> 008003 \| r 000012=34 w 7E0010=01$/);
 });
 
 test("only a single step has the kind step", async () => {

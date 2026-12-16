@@ -164,7 +164,9 @@ server.tool(
 server.tool(
   "bsnes_step_into",
   "Execute exactly one 65C816 instruction and return the resulting CPU state. " +
-  "Enters subroutines (JSR/JSL). Blocks until the step completes. When stepping " +
+  "Enters subroutines (JSR/JSL). Blocks until the step completes. The answer's `access` is what the " +
+  "instruction read and wrote, a byte at a time, as bsnes recorded the accesses; `smpAccess` the same for " +
+  "the SPC700's last instruction. When stepping " +
   "into a JSR/JSL lands the PC on a labeled entry, the response also carries a " +
   "`comment` (the loaded symbol file's first-line comment for the function) -- a live drift-check on the " +
   "callee's contract.",
@@ -196,7 +198,8 @@ server.tool(
   "bsnes_step_run",
   "Single-step a run of instructions in one call and return one line for each: the instruction as " +
   "bsnes disassembles it (with the registers before it executed), a '; name' where the address has a " +
-  "comment in the loaded symbols, and '-> ADDR' for where execution went. Before each instruction the " +
+  "comment in the loaded symbols, '-> ADDR' for where execution went, and after it '| r ADDR=VV w ADDR=VV' " +
+  "for each byte the instruction read and wrote, in order, as bsnes recorded the accesses. Before each instruction the " +
   "run stops if that instruction is a return (RTS/RTL/RTI; RET/RETI), is a call (JSR/JSL; " +
   "CALL/PCALL/TCALL) unless over_calls is set, or lies outside lo..hi when a range is given; it also " +
   "stops after `count` instructions, and when a step ends with anything but its own step event (a " +

@@ -24,10 +24,14 @@ uint8 CPUDebugger::hvbjoy()
 
 #ifdef ALT_CPU_CPP
 void CPUDebugger::op_irq(uint16 vector) {
+  debugger.cpu_in_interrupt = true;
   CPU::op_irq(vector);
+  debugger.cpu_in_interrupt = false;
 #else
 void CPUDebugger::op_irq() {
+  debugger.cpu_in_interrupt = true;
   CPU::op_irq();
+  debugger.cpu_in_interrupt = false;
   const auto& vector = status.interrupt_vector;
 #endif
   if (debugger.step_cpu) {
@@ -115,6 +119,7 @@ void CPUDebugger::op_step() {
     if((opcode & 0x1f) == 0x10) arms[regs.pc] |= branch_taken(opcode) ? ArmTaken : ArmNotTaken;
   }
 
+  debugger.cpu_access.start(regs.pc);
   CPU::op_step();
   synchronize_smp();
   
@@ -140,6 +145,7 @@ alwaysinline uint8_t CPUDebugger::op_readpc() {
 
 uint8 CPUDebugger::op_read(uint32 addr) {
   uint8 data = CPU::op_read(addr);
+  if (!debugger.cpu_in_interrupt) debugger.cpu_access.add(addr, data, false);
   // ignore dummy reads that can be caused by interrupts
   if (!interrupt_pending()) {
     usage[addr] |= UsageRead;
@@ -164,6 +170,7 @@ uint8 CPUDebugger::dma_read(uint32 abus) {
 }
 
 void CPUDebugger::op_write(uint32 addr, uint8 data) {
+  if (!debugger.cpu_in_interrupt) debugger.cpu_access.add(addr, data, true);
   debugger.breakpoint_test(Debugger::Breakpoint::Source::CPUBus, Debugger::Breakpoint::Mode::Write, addr, data);
   CPU::op_write(addr, data);
   usage[addr] |= UsageWrite;

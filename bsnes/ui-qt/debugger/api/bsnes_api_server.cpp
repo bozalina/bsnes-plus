@@ -280,6 +280,22 @@ json BsnesApiServer::getSmpStateJson() {
     return {{"registers", regs}, {"flags", flags}};
 }
 
+// ── accessJson ────────────────────────────────────────────────────────────────
+// What the instruction a CPU last executed read and wrote (SNES::Debugger::AccessLog): its
+// address, and each access in order as {"read" or "write": the bus address, "value": the byte}.
+// Nothing is read to build it: the values are the ones the accesses carried.
+
+static json accessJson(const SNES::Debugger::AccessLog& log, int width) {
+    json list = json::array();
+    for (unsigned n = 0; n < log.count; n++) {
+        const auto& a = log.entry[n];
+        list.push_back({{a.write ? "write" : "read", hexStr(a.addr, width)}, {"value", hexStr(a.data, 2)}});
+    }
+    json out = {{"pc", hexStr(log.pc, width)}, {"accesses", list}};
+    if (log.overflow) out["overflow"] = true;
+    return out;
+}
+
 // ── buildBreakResult ──────────────────────────────────────────────────────────
 // Assembles the JSON payload returned by break/step endpoints.
 // Must be called from the Qt main thread.
@@ -314,6 +330,10 @@ json BsnesApiServer::buildBreakResult() {
         {"smpDisasm",     std::string(smpBuf)},
         {"frame",         (unsigned long long)interface.framesTotal},
     };
+    // What the instruction each CPU last executed read and wrote: after a single step, the
+    // stepped instruction's, with its address in `pc`.
+    if (SNES::debugger.cpu_access.started) result["access"] = accessJson(SNES::debugger.cpu_access, 6);
+    if (SNES::debugger.smp_access.started) result["smpAccess"] = accessJson(SNES::debugger.smp_access, 4);
     // The breakpoint that fired, while it still exists: a one-shot is removed once this is built.
     // Its source says which processor the stop belongs to.
     if (SNES::debugger.break_event == SNES::Debugger::BreakEvent::BreakpointHit
@@ -2011,7 +2031,23 @@ void BsnesApiServer::setupRoutes() {
           "breakpoint":    { "$ref": "#/components/schemas/Breakpoint",
                              "description": "The breakpoint that fired, when breakEvent is BreakpointHit. Its source tells an S-CPU stop (CPUBus) from an SPC700 stop (APURAM, DSP)." },
           "frame":         { "type": "integer",
-                             "description": "Frames shown since bsnes started. A movie answer's startFrame is this count when the movie began, so frame - startFrame places a stop in the movie." }
+                             "description": "Frames shown since bsnes started. A movie answer's startFrame is this count when the movie began, so frame - startFrame places a stop in the movie." },
+          "access":        { "$ref": "#/components/schemas/Access",
+                             "description": "What the S-CPU instruction last executed read and wrote. After a single step, the stepped instruction's." },
+          "smpAccess":     { "$ref": "#/components/schemas/Access",
+                             "description": "The same for the SPC700." }
+        }
+      },
+
+      "Access": {
+        "type": "object",
+        "description": "The data accesses of one instruction, a byte at a time, in the order it made them, each with the value it carried. Recorded as the instruction makes them: nothing is read to answer. Not in it: the instruction's own opcode and operand fetches, an interrupt's entry, DMA.",
+        "properties": {
+          "pc":       { "type": "string", "description": "The instruction's address.", "example": "C08000" },
+          "accesses": { "type": "array", "items": { "type": "object",
+                        "description": "{\"read\": address} or {\"write\": address}, and \"value\": the byte.",
+                        "example": { "write": "7E1234", "value": "5A" } } },
+          "overflow": { "type": "boolean", "description": "Present when the instruction made more accesses than the 32 kept." }
         }
       },
 

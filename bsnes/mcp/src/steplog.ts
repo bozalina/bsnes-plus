@@ -30,6 +30,17 @@
 //   pc, bytes, line, regs
 //               for step, step_over, step_out and run_to: the instruction the command started on (its
 //               address, its bytes in hex, its disassembly line) and the registers before it executed
+//   mem         for step and step_over: what the instruction at pc read and wrote, a byte at a time
+//               in the order it made the accesses, each {"read": address} or {"write": address} with
+//               "value": the byte, addresses as the bus gave them. bsnes records each access as the
+//               instruction makes it, so nothing is read for the log, and a register that changes
+//               when it is read is read only by the instruction itself. The instruction's own fetches
+//               are not in it, nor an interrupt's entry, nor a DMA. An empty list: it touched no
+//               memory. Absent when bsnes gave no accesses of that instruction: a step over a call,
+//               whose accesses are the return's; a step a breakpoint cut short before it ran; a
+//               bsnes older than the access log, or a log written before it.
+//   mem_overflow
+//               true when the instruction made more accesses than bsnes keeps (32), the first 32 in mem
 //   next, next_line, next_regs
 //               where that CPU is afterwards: the address of the instruction it will execute next, that
 //               instruction's disassembly line, and the registers there
@@ -175,6 +186,12 @@ export function playPorts(given: string | undefined, manifest: string | null, mo
   return (manifest !== null ? manifestPorts(manifest, moviePath) : null) ?? { port1: "joypad", port2: "none" };
 }
 
+/** A record's mem as a run's line shows it: ` | r 7E0012=34 w 7E2000=35`, or nothing for none. */
+export function memText(mem: unknown): string {
+  if (!Array.isArray(mem) || mem.length === 0) return "";
+  return " | " + mem.map((a: any) => (a.write !== undefined ? `w ${a.write}` : `r ${a.read}`) + `=${a.value}`).join(" ");
+}
+
 export interface RunOptions { cpu: Cpu; count: number; lo?: string; hi?: string; over_calls?: boolean }
 export interface RunResult { steps: number; stopped: string; lines: string[]; next: string }
 
@@ -208,6 +225,18 @@ export class Recorder {
     return out;
   }
 
+  /**
+   * What the instruction at `pc` read and wrote, from a stepping answer: its `access` (the
+   * S-CPU's) or `smpAccess`, when bsnes says the accesses are that instruction's. A step over a
+   * call ends on the callee's return, and its accesses are the return's: then nothing. bsnes
+   * records each access as the instruction makes it, so nothing is read here or there.
+   */
+  private memOf(cpu: Cpu, answer: any, pc: string): Record<string, unknown> {
+    const log = cpu === "cpu" ? answer?.access : answer?.smpAccess;
+    if (!log || !Array.isArray(log.accesses) || parseInt(String(log.pc), 16) !== parseInt(pc, 16)) return {};
+    return { mem: log.accesses, ...(log.overflow ? { mem_overflow: true } : {}) };
+  }
+
   private write(cpu: Cpu, fields: Record<string, unknown>): void {
     this.log.append(fields);
     this.last[cpu] = `${fields.next}/${fields.event}`;
@@ -231,8 +260,9 @@ export class Recorder {
     try { b = await this.before(cpu); } catch { /* not paused: let the step itself say so */ }
     const answer = await this.api("POST", path);
     if (b) {
+      const mem = kind === "step" || kind === "step_over" ? this.memOf(cpu, answer, b.pc) : {};
       this.write(cpu, { tool, kind, cpu, event: answer?.breakEvent, pc: b.pc, bytes: b.bytes, line: b.line, regs: b.regs,
-                        ...this.after(cpu, answer), ...extra });
+                        ...mem, ...this.after(cpu, answer), ...extra });
     }
     return answer;
   }
@@ -291,9 +321,10 @@ export class Recorder {
       else {
         const answer = await this.api("POST", call ? over : into);
         const fields: Record<string, unknown> = { tool, kind: call ? "step_over" : "step", cpu, event: answer?.breakEvent, pc: b.pc,
-                                                  bytes: b.bytes, line: b.line, regs: b.regs, ...this.after(cpu, answer), via: "run" };
+                                                  bytes: b.bytes, line: b.line, regs: b.regs, ...this.memOf(cpu, answer, b.pc),
+                                                  ...this.after(cpu, answer), via: "run" };
         this.write(cpu, fields);
-        lines.push(`${shown} -> ${fields.next}`);
+        lines.push(`${shown} -> ${fields.next}${memText(fields.mem)}`);
         steps += 1;
         if (answer?.breakEvent !== own) { stopped = String(answer?.breakEvent); const n = await this.before(cpu); return { steps, stopped, lines, next: n.line }; }
         continue;

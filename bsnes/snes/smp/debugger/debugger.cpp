@@ -64,6 +64,7 @@ void SMPDebugger::op_step() {
     }
   }
 
+  debugger.smp_access.start(regs.pc);
   SMP::op_step();
   if(memory_branch) arms[branch_pc] |= regs.pc == falls_to ? ArmNotTaken : ArmTaken;
   synchronize_cpu();
@@ -77,12 +78,14 @@ alwaysinline uint8_t SMPDebugger::op_readpc() {
 
 uint8 SMPDebugger::op_read(uint16 addr) {
   uint8 data = SMP::op_read(addr);
+  debugger.smp_access.add(addr, data, false);
   usage[addr] |= UsageRead;
   debugger.breakpoint_test(Debugger::Breakpoint::Source::APURAM, Debugger::Breakpoint::Mode::Read, addr, data);
   return data;
 }
 
 void SMPDebugger::op_write(uint16 addr, uint8 data) {
+  debugger.smp_access.add(addr, data, true);
   debugger.breakpoint_test(Debugger::Breakpoint::Source::APURAM, Debugger::Breakpoint::Mode::Write, addr, data);
   SMP::op_write(addr, data);
   usage[addr] |= UsageWrite;

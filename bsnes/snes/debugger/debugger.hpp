@@ -87,6 +87,32 @@ public:
   // written for it.
   bool record_arms;
 
+  // What the instruction a CPU last executed read and wrote on its bus, a byte at a time and in
+  // the order the instruction made the accesses, each with the value it carried. An access is
+  // recorded as the instruction makes it: nothing is read for the log, so a register that
+  // changes when it is read is read only by the instruction itself. The instruction's own
+  // fetches of its opcode and operand are not in it, and neither is an interrupt's entry (its
+  // pushes and its read of the vector), nor a DMA. op_step starts it as each instruction starts
+  // to execute, after every place a step or a breakpoint can pause, so while the emulator is
+  // paused it holds the instruction before the one it is paused on; `pc` is that instruction's
+  // address. A breakpoint on a read or a write pauses in the middle of an instruction, and then
+  // it holds what that instruction did up to the access that fired.
+  struct Access { unsigned addr; uint8 data; bool write; };
+  struct AccessLog {
+    enum { Limit = 32 };
+    Access entry[Limit];
+    unsigned count = 0;
+    bool overflow = false;          // the instruction made more than Limit accesses
+    unsigned pc = 0;
+    bool started = false;           // an instruction has started since the log was made
+    void start(unsigned at) { count = 0; overflow = false; pc = at; started = true; }
+    void add(unsigned addr, uint8 data, bool write) {
+      if(count < Limit) entry[count++] = {addr, data, write}; else overflow = true;
+    }
+  };
+  AccessLog cpu_access, smp_access;
+  bool cpu_in_interrupt = false;   // while set, the S-CPU is taking an interrupt: no access is logged
+
   enum class StepType : unsigned {
     None, StepToNMI, StepToIRQ, StepToVBlank, StepToHBlank, StepInto, StepOver, StepOut
   } step_type;

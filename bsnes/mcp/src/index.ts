@@ -275,8 +275,9 @@ server.tool(
   "Requires a loaded cartridge with power on.",
   {},
   async () => {
-    recorder.forgetMovie();
-    return shown(await api("POST", "/reset"));
+    const answer = await api("POST", "/reset");
+    recorder.logRestart("bsnes_reset", "reset");
+    return shown(answer);
   }
 );
 
@@ -298,8 +299,9 @@ server.tool(
   "state. More thorough than bsnes_reset.",
   {},
   async () => {
-    recorder.forgetMovie();
-    return shown(await api("POST", "/power-cycle"));
+    const answer = await api("POST", "/power-cycle");
+    recorder.logRestart("bsnes_power_cycle", "power_cycle");
+    return shown(answer);
   }
 );
 

@@ -21,6 +21,10 @@
 //               stop        a paused status: a breakpoint hit, or any other pause, seen by polling
 //               movie_stop  a movie stopped at a breakpoint
 //               movie_end   a movie played to its end
+//               movie_start a movie started and left playing (bsnes_play_movie with wait false);
+//                           every answer of bsnes_play_movie is one record of these three
+//               reset       a soft reset (bsnes_reset)
+//               power_cycle a power cycle (bsnes_power_cycle)
 //               read        memory read at a stop (bsnes_read_memory)
 //               dump        memory dumped to a file at a stop (bsnes_dump_memory)
 //               change      a call that put values in the machine, which the server allowed
@@ -323,7 +327,12 @@ export class Recorder {
     if (typeof answer?.played !== "string") return;
     this.movie = { path: answer.played, startFrame: typeof answer.startFrame === "number" ? answer.startFrame : 0 };
     if (typeof answer.port1 === "string" && typeof answer.port2 === "string") this.movie.ports = `${answer.port1}+${answer.port2}`;
-    if (!answer.opcodeAddr) return;
+    if (!answer.opcodeAddr) {
+      // started and left playing: the start is the record, as the stop or the end is otherwise
+      this.log.append({ tool, kind: "movie_start", ...this.when({ frame: this.movie.startFrame }) });
+      this.expectStop = true;
+      return;
+    }
     const cpu = answer.stopped === "breakpoint" ? cpuOfStop(answer) : "cpu";
     this.write(cpu, { tool, kind: answer.stopped === "breakpoint" ? "movie_stop" : "movie_end", cpu, event: answer.breakEvent,
                       ...this.after(cpu, answer) });
@@ -338,6 +347,15 @@ export class Recorder {
     try { status = await this.api("GET", "/status"); } catch { return {}; }
     if (!status?.paused) return {};
     return { at: status.opcodeAddr, at_line: status.disasm, smp_at: status.smpOpcodeAddr, ...this.when(status) };
+  }
+
+  /**
+   * Logs a reset or a power cycle, which bsnes has made: the machine starts again as its hardware
+   * does, and no movie is playing. The next paused status is news.
+   */
+  logRestart(tool: string, kind: "reset" | "power_cycle"): void {
+    this.forgetMovie();
+    this.log.append({ tool, kind });
   }
 
   /**

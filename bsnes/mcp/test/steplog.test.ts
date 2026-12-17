@@ -538,6 +538,32 @@ test("a change is no stop: the next paused status is news", async () => {
   assert.deepEqual(records().map(r => r.kind), ["stop", "change", "stop"]);
 });
 
+test("a movie started without waiting is a movie_start, which names the movie, its ports and the frame it began on", () => {
+  const { rec, records } = setup();
+  rec.logMovie("bsnes_play_movie", { played: "/m/a.bsv", playing: true, startFrame: 400, port1: "joypad", port2: "multitap" });
+  const [r] = records();
+  assert.equal(r.tool, "bsnes_play_movie");
+  assert.equal(r.kind, "movie_start");
+  assert.equal(r.movie, "/m/a.bsv");
+  assert.equal(r.ports, "joypad+multitap");
+  assert.equal(r.frame, 0);
+  assert.equal(r.frame_total, 400);
+  assert.ok(!("cpu" in r) && !("next" in r), "it says where no CPU is");
+});
+
+test("a reset and a power cycle are records, and the movie is forgotten", async () => {
+  const { rec, fake, records } = setup();
+  rec.logMovie("bsnes_play_movie", { ...fake.breakResult("BreakpointHit"), played: "/m/a.bsv", stopped: "breakpoint", startFrame: 0 });
+  rec.logRestart("bsnes_reset", "reset");
+  rec.logRestart("bsnes_power_cycle", "power_cycle");
+  await rec.stepped("bsnes_step_into", "step", "cpu", "/step/into");
+  const [, reset, power, step] = records();
+  assert.deepEqual([reset.tool, reset.kind], ["bsnes_reset", "reset"]);
+  assert.deepEqual([power.tool, power.kind], ["bsnes_power_cycle", "power_cycle"]);
+  assert.ok(!("movie" in reset) && !("cpu" in reset));
+  assert.ok(!("movie" in step), "no movie is playing after a reset");
+});
+
 test("a read with no log answers as before", async () => {
   const fake = machine();
   const rec = new Recorder(fake.api, new StepLog(undefined));

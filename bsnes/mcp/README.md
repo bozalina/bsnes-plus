@@ -86,7 +86,11 @@ server appends a JSON record for every answer that says where a CPU is: each sin
 out, run to a blank or an interrupt, break, paused status, movie stop and movie end, for the S-CPU
 and the SPC700. A record says which kind it was, the instruction the command started on with the
 registers before it executed, where that CPU is afterwards, and the movie and the frame within it
-when a movie has been played. Only a single step has the kind `step`, and `seq` gives the order of
-the records in a file. The fields are listed at the top of `src/steplog.ts`.
+when a movie has been played. Every memory read the server answers is a record too: a
+`bsnes_read_memory` is a `read`, with the bus, the address, the bytes, where each CPU is paused and
+the movie and frame, and a `bsnes_dump_memory` is a `dump`, with its file's SHA-256 and, up to 4096
+bytes, the bytes; the answer's `logged` is the record's `seq`. A read or a dump moves no CPU and has
+no `cpu` field. Only a single step has the kind `step`, and `seq` gives the order of the records in a
+file. The fields are listed at the top of `src/steplog.ts`.
 
 Tests: `node_modules/.bin/tsx --test test/*.test.ts`.

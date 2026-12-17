@@ -29,6 +29,9 @@ class Fake {
   smpAccess: { pc: string; accesses: Access[] } | null = null;
   givesAccess = true;
   overflow = false;                      // the next step made more accesses than bsnes keeps
+  running = false;                       // bsnes refuses a read while the emulator runs
+  memory = new Map<string, number[]>();  // what each bus holds, by bus name, from address 0
+  lastEvent = "BreakpointHit";
   constructor(public program: Map<number, Ins>, start: number, public smpProgram = new Map<number, Ins>(), public smpPc = 0x0200) {
     this.pc = start;
   }
@@ -39,6 +42,10 @@ class Fake {
   private smpRegs() {
     return { registers: { pc: this.hex(this.smpPc, 4), a: "00", x: "12", y: "00", sp: "FF", p: "4A" },
              flags: { n: false, v: true, p: false, b: false, h: true, i: false, z: true, c: false } };
+  }
+  bytesOf(source: string, at: number, count: number) {
+    const bus = this.memory.get(source) ?? [];
+    return Array.from({ length: count }, (_, i) => bus[at + i] ?? 0);
   }
   hex(n: number, w: number) { return n.toString(16).toUpperCase().padStart(w, "0"); }
   private line(at: number) {
@@ -58,6 +65,21 @@ class Fake {
   }
   api = async (method: string, path: string, _body?: unknown): Promise<any> => {
     this.calls.push(`${method} ${path}`);
+    const read = path.match(/^\/memory\/(\w+)\?addr=(\w+)&count=(\d+)$/);
+    if (method === "GET" && read) {
+      if (this.running) throw new Error("bsnes API error 409: The emulator must be paused.");
+      const [, source, addr, count] = read, at = parseInt(addr, 16);
+      return { source, addr: this.hex(at, 6), count: Number(count), data: this.bytesOf(source, at, Number(count)) };
+    }
+    const dump = path.match(/^\/memory\/(\w+)\/dump$/);
+    if (method === "POST" && dump) {
+      if (this.running) throw new Error("bsnes API error 409: The emulator must be paused.");
+      const { addr, count, path: file } = _body as { addr: string; count: number; path: string };
+      writeFileSync(file, Buffer.from(this.bytesOf(dump[1], parseInt(addr, 16), count)));
+      return { source: dump[1], addr: this.hex(parseInt(addr, 16), 6), count, path: file, written: count };
+    }
+    if (method === "GET" && path === "/status")
+      return this.running ? { paused: false, loaded: true, breakEvent: "None", cpu: null } : { ...this.breakResult(this.lastEvent), loaded: true };
     const ins = this.program.get(this.pc);
     const sins = this.smpProgram.get(this.smpPc);
     switch (`${method} ${path}`) {
@@ -71,6 +93,7 @@ class Fake {
                         ...(this.overflow ? { overflow: true } : {}) };
         this.pc = ins!.next(this); this.frame += 1;
         const event = this.breakNext ?? "CPUStep"; this.breakNext = null;
+        this.lastEvent = event;
         return this.breakResult(event);
       }
       case "POST /smp/step/into": case "POST /smp/step/over": {
@@ -430,6 +453,83 @@ test("a break is the S-CPU's record", () => {
   const { rec, fake, records } = setup();
   rec.logBreak("bsnes_break", fake.breakResult("None"));
   assert.deepEqual(records().map(r => [r.kind, r.cpu, r.next]), [["break", "cpu", "008000"]]);
+});
+
+// ---- memory reads ---------------------------------------------------------------------------
+
+test("a memory read is a record of the bus, the address, the bytes, and the movie and frame it was read at", async () => {
+  const { rec, fake, records } = setup();
+  const bus: number[] = [];
+  bus[0x7E0012] = 0x34; bus[0x7E0013] = 0x12;
+  fake.memory.set("cpu", bus);
+  rec.logMovie("bsnes_play_movie", { ...fake.breakResult("BreakpointHit"), played: "/m/a.bsv", stopped: "breakpoint", startFrame: 400,
+                                     port1: "joypad", port2: "multitap" });
+  const answer = await rec.read("bsnes_read_memory", "cpu", "7E0012", 3);
+  assert.deepEqual(answer.data, [0x34, 0x12, 0x00], "the answer is bsnes's, as before");
+  const [, r] = records();
+  assert.equal(r.kind, "read");
+  assert.equal(r.tool, "bsnes_read_memory");
+  assert.equal(r.source, "cpu");
+  assert.equal(r.addr, "7E0012");
+  assert.equal(r.count, 3);
+  assert.equal(r.bytes, "341200");
+  assert.equal(r.movie, "/m/a.bsv");
+  assert.equal(r.frame, 600);
+  assert.equal(r.ports, "joypad+multitap");
+  assert.equal(r.frame_total, 1000);
+  assert.equal(answer.logged, r.seq, "the answer names the record that holds it");
+});
+
+test("a read says where each CPU is paused, and is no CPU's record", async () => {
+  const { rec, records } = setup();
+  await rec.read("bsnes_read_memory", "apuram", "00F4", 4);
+  const [r] = records();
+  assert.equal(r.at, "008000");
+  assert.equal(r.smp_at, "0200");
+  assert.match(r.at_line, /sei/);
+  assert.ok(!("cpu" in r) && !("next" in r) && !("pc" in r), "a read moves no CPU, so the walk reads nothing from it");
+});
+
+test("a read is not a stop: a status after it that shows the same place is not a second record", async () => {
+  const { rec, fake, records } = setup();
+  await rec.stepped("bsnes_step_into", "step", "cpu", "/step/into");
+  await rec.read("bsnes_read_memory", "cpu", "7E0000", 1);
+  rec.logStatus("bsnes_get_status", { ...fake.breakResult("CPUStep"), loaded: true });
+  assert.deepEqual(records().map(r => r.kind), ["step", "read"]);
+});
+
+test("a read bsnes refuses is not logged, and the refusal is the answer", async () => {
+  const { rec, fake, records } = setup();
+  fake.running = true;
+  await assert.rejects(rec.read("bsnes_read_memory", "cpu", "7E0000", 1), /409/);
+  assert.equal(records().length, 0);
+});
+
+test("a read with no log answers as before", async () => {
+  const fake = machine();
+  const rec = new Recorder(fake.api, new StepLog(undefined));
+  const answer = await rec.read("bsnes_read_memory", "cpu", "7E0000", 2);
+  assert.deepEqual(answer.data, [0, 0]);
+  assert.ok(!("logged" in answer));
+});
+
+test("a dump is a record of its file and its hash, and of its bytes when they are no more than a read's", async () => {
+  const { dir, rec, fake, records } = setup();
+  fake.memory.set("vram", [1, 2, 3, 4]);
+  const small = join(dir, "small.bin"), large = join(dir, "large.bin");
+  await rec.dump("bsnes_dump_memory", "vram", "0000", 4, small);
+  await rec.dump("bsnes_dump_memory", "vram", "0000", 4097, large);
+  const [a, b] = records();
+  assert.equal(a.kind, "dump");
+  assert.equal(a.source, "vram");
+  assert.equal(a.addr, "000000");
+  assert.equal(a.count, 4);
+  assert.equal(a.path, small);
+  assert.equal(a.bytes, "01020304");
+  assert.equal(a.sha256, "9f64a747e1b97f131fabb6b447296c9b6f0201e79fb3c5356e6c77e89b6a806a");
+  assert.equal(b.count, 4097);
+  assert.ok(!("bytes" in b), "more than 4096 bytes: the hash alone");
+  assert.equal(b.sha256.length, 64);
 });
 
 // ---- the run --------------------------------------------------------------------------------

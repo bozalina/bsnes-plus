@@ -21,8 +21,20 @@
 //               stop        a paused status: a breakpoint hit, or any other pause, seen by polling
 //               movie_stop  a movie stopped at a breakpoint
 //               movie_end   a movie played to its end
+//               read        memory read at a stop (bsnes_read_memory)
+//               dump        memory dumped to a file at a stop (bsnes_dump_memory)
 //               Only `step` is a single step. A step made by bsnes_step_run is a `step` like any
-//               other, with via = "run".
+//               other, with via = "run". A read and a dump move no CPU: they have no cpu, pc or
+//               next, so what reads the log for where execution went reads nothing from them.
+//   source, addr, count, bytes
+//               for read and dump: the bus, the first address as bsnes gave it, how many bytes, and
+//               the bytes in hex, in address order. A dump has bytes only when there are no more than
+//               4096, and has `path`, the file bsnes wrote, and `sha256`, the hash of what the file
+//               held when the server read it back; neither, when the file is on another machine.
+//               A read that bsnes refuses (the emulator running) is not logged.
+//   at, at_line, smp_at
+//               for read and dump: where the S-CPU is paused (its address and disassembly line), and
+//               where the SPC700 is
 //   cpu         "cpu" (the S-CPU) or "smp" (the SPC700): the CPU the record is about
 //   event       the break event the answer carried: CPUStep, SMPStep, BreakpointHit or None. A single
 //               step that ran as asked has CPUStep (SMPStep on the SPC700); any other event means
@@ -55,7 +67,8 @@
 //
 // Addresses are as the emulator gives them: an S-CPU address may be a mirror ($00:8000 for $C0:8000).
 // canonical() below maps one to the address a listing uses.
-import { appendFileSync, existsSync, mkdirSync, openSync, readSync, closeSync, fstatSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, openSync, readSync, readFileSync, closeSync, fstatSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { basename, dirname, join } from "node:path";
 
 export type Cpu = "cpu" | "smp";
@@ -214,6 +227,12 @@ export class Recorder {
       ? { next: answer?.opcodeAddr, next_line: answer?.disasm, next_regs: answer?.cpu?.registers }
       : { next: answer?.smpOpcodeAddr ?? answer?.smp?.registers?.pc, next_line: answer?.smpDisasm, next_regs: answer?.smp?.registers };
     if (answer?.breakpoint) out.breakpoint = answer.breakpoint;
+    return { ...out, ...this.when(answer) };
+  }
+
+  /** The movie, the frame within it, its ports and the frames since bsnes started, from an answer's frame. */
+  private when(answer: any): Record<string, unknown> {
+    const out: Record<string, unknown> = {};
     if (typeof answer?.frame === "number") {
       if (this.movie) {
         out.movie = this.movie.path;
@@ -292,6 +311,48 @@ export class Recorder {
     const cpu = answer.stopped === "breakpoint" ? cpuOfStop(answer) : "cpu";
     this.write(cpu, { tool, kind: answer.stopped === "breakpoint" ? "movie_stop" : "movie_end", cpu, event: answer.breakEvent,
                       ...this.after(cpu, answer) });
+  }
+
+  /**
+   * Where each CPU is paused, and when, for a record of a read: the status bsnes gives right after
+   * it. A read needs the emulator paused, so nothing ran between the read and the status.
+   */
+  private async pausedAt(): Promise<Record<string, unknown>> {
+    let status: any = null;
+    try { status = await this.api("GET", "/status"); } catch { return {}; }
+    if (!status?.paused) return {};
+    return { at: status.opcodeAddr, at_line: status.disasm, smp_at: status.smpOpcodeAddr, ...this.when(status) };
+  }
+
+  /**
+   * Reads memory and logs what was read: the bus, the address bsnes gave, the bytes, and where and
+   * when. The answer is bsnes's, with `logged`, the record's seq, when the log holds it. A read
+   * bsnes refuses throws, and nothing is logged.
+   */
+  async read(tool: string, source: string, addr: string, count: number): Promise<any> {
+    const answer = await this.api("GET", `/memory/${source}?addr=${addr}&count=${count}`);
+    const data: number[] = Array.isArray(answer?.data) ? answer.data : [];
+    const record = this.log.append({ tool, kind: "read", source, addr: answer?.addr ?? addr, count: data.length,
+                                     bytes: hexBytes(data), ...(await this.pausedAt()) });
+    return record ? { ...answer, logged: record.seq } : answer;
+  }
+
+  /**
+   * Dumps memory to a file and logs it: the bus, the address, the count, the file, the SHA-256 of
+   * what the file holds, and the bytes themselves when there are no more than a read gives (4096).
+   * The hash and the bytes are read back from the file, so they are absent when the file is on
+   * another machine.
+   */
+  async dump(tool: string, source: string, addr: string, count: number, path: string): Promise<any> {
+    const answer = await this.api("POST", `/memory/${source}/dump`, { addr, count, path });
+    const fields: Record<string, unknown> = { tool, kind: "dump", source, addr: answer?.addr ?? addr, count, path };
+    try {
+      const held = readFileSync(path);
+      fields.sha256 = createHash("sha256").update(held).digest("hex");
+      if (held.length <= 4096) fields.bytes = hexBytes([...held]);
+    } catch { /* not on this machine */ }
+    const record = this.log.append({ ...fields, ...(await this.pausedAt()) });
+    return record ? { ...answer, logged: record.seq } : answer;
   }
 
   /**

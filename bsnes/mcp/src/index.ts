@@ -742,7 +742,9 @@ server.tool(
   "apu (full 16-bit SPC700 bus), apuram (the SPC700's 64 KB RAM — SMP code, " +
   "the $F4-$F7 mailbox ports), dsp (the 128 S-DSP registers), " +
   "vram, oam, cgram, cartrom (raw ROM file), cartram (save RAM). " +
-  "Count is capped at 4096. Requires the emulator to be paused.",
+  "Count is capped at 4096. Requires the emulator to be paused. " +
+  "Each read is a record of the step log (kind `read`): the bus, the address, the bytes, where " +
+  "each CPU is paused, and the movie and frame; the answer's `logged` is the record's seq.",
   {
     source: z.enum(["cpu", "apu", "apuram", "dsp", "vram", "oam", "cgram", "cartrom", "cartram"])
       .describe("Memory bus to read from"),
@@ -750,15 +752,7 @@ server.tool(
     count: z.number().int().min(1).max(4096).default(256)
       .describe("Number of bytes to read (default 256, max 4096)"),
   },
-  async ({ source, addr, count }) => ({
-    content: [{
-      type: "text",
-      text: JSON.stringify(
-        await api("GET", `/memory/${source}?addr=${addr}&count=${count}`),
-        null, 2
-      )
-    }]
-  })
+  async ({ source, addr, count }) => shown(await recorder.read("bsnes_read_memory", source, addr, count))
 );
 
 server.tool(
@@ -767,7 +761,9 @@ server.tool(
   "bsnes. Use this instead of bsnes_read_memory for large regions (more than " +
   "a few hundred bytes) — it writes raw bytes to disk with no size cap and " +
   "no data passing through the conversation. Requires the emulator to be " +
-  "paused. The file is written on the bsnes host; provide an absolute path.",
+  "paused. The file is written on the bsnes host; provide an absolute path. " +
+  "Each dump is a record of the step log (kind `dump`): the bus, the address, the count, the " +
+  "file, its SHA-256, and its bytes when there are no more than 4096.",
   {
     source: z.enum(["cpu","apu","apuram","dsp","vram","oam","cgram","cartrom","cartram"])
       .describe("Memory bus to read from (use 'cpu' for WRAM/ROM/registers)"),
@@ -778,14 +774,7 @@ server.tool(
     path: z.string()
       .describe("Absolute file path on the bsnes host to write the raw bytes to"),
   },
-  async ({ source, addr, count, path }) => ({
-    content: [{
-      type: "text",
-      text: JSON.stringify(
-        await api("POST", `/memory/${source}/dump`, { addr, count, path }),
-        null, 2)
-    }]
-  })
+  async ({ source, addr, count, path }) => shown(await recorder.dump("bsnes_dump_memory", source, addr, count, path))
 );
 
 server.tool(

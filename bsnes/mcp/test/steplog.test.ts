@@ -564,6 +564,17 @@ test("a reset and a power cycle are records, and the movie is forgotten", async 
   assert.ok(!("movie" in step), "no movie is playing after a reset");
 });
 
+test("a reload and a cartridge load are restarts too, the load with the file it loaded", () => {
+  const { rec, fake, records } = setup();
+  rec.logMovie("bsnes_play_movie", { ...fake.breakResult("BreakpointHit"), played: "/m/a.bsv", stopped: "breakpoint", startFrame: 0 });
+  rec.logRestart("bsnes_reload", "reload");
+  rec.logRestart("bsnes_load_cartridge", "cartridge_load", { path: "/b/som.sfc" });
+  const [, reload, load] = records();
+  assert.deepEqual([reload.tool, reload.kind], ["bsnes_reload", "reload"]);
+  assert.deepEqual([load.tool, load.kind, load.path], ["bsnes_load_cartridge", "cartridge_load", "/b/som.sfc"]);
+  assert.ok(!("movie" in load) && !("cpu" in load));
+});
+
 test("a read with no log answers as before", async () => {
   const fake = machine();
   const rec = new Recorder(fake.api, new StepLog(undefined));

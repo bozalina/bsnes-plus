@@ -288,8 +288,9 @@ server.tool(
   "assembly build).",
   {},
   async () => {
-    recorder.forgetMovie();
-    return shown(await api("POST", "/reload"));
+    const answer = await api("POST", "/reload");
+    recorder.logRestart("bsnes_reload", "reload");
+    return shown(answer);
   }
 );
 
@@ -315,8 +316,9 @@ server.tool(
       .describe("Absolute filesystem path to the ROM file, e.g. '/home/user/roms/som.sfc'"),
   },
   async ({ path }) => {
-    recorder.forgetMovie();
-    return shown(await api("POST", "/cartridge/load", { path }));
+    const answer = await api("POST", "/cartridge/load", { path });
+    recorder.logRestart("bsnes_load_cartridge", "cartridge_load", { path });
+    return shown(answer);
   }
 );
 

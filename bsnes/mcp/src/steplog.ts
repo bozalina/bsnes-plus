@@ -25,6 +25,9 @@
 //                           every answer of bsnes_play_movie is one record of these three
 //               reset       a soft reset (bsnes_reset)
 //               power_cycle a power cycle (bsnes_power_cycle)
+//               reload      the cartridge loaded again from its file (bsnes_reload)
+//               cartridge_load
+//                           a cartridge loaded from a file (bsnes_load_cartridge), with `path`
 //               read        memory read at a stop (bsnes_read_memory)
 //               dump        memory dumped to a file at a stop (bsnes_dump_memory)
 //               change      a call that put values in the machine, which the server allowed
@@ -350,12 +353,15 @@ export class Recorder {
   }
 
   /**
-   * Logs a reset or a power cycle, which bsnes has made: the machine starts again as its hardware
-   * does, and no movie is playing. The next paused status is news.
+   * Logs a restart that bsnes has made: a reset or a power cycle, where the machine starts again
+   * as its hardware does, or a reload or a load of a cartridge, which powers it on from the file
+   * (`extra` gives the load its path). No movie is playing after one. The next paused status is
+   * news.
    */
-  logRestart(tool: string, kind: "reset" | "power_cycle"): void {
+  logRestart(tool: string, kind: "reset" | "power_cycle" | "reload" | "cartridge_load",
+             extra: Record<string, unknown> = {}): void {
     this.forgetMovie();
-    this.log.append({ tool, kind });
+    this.log.append({ tool, kind, ...extra });
   }
 
   /**

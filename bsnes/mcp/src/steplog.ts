@@ -23,8 +23,13 @@
 //               movie_end   a movie played to its end
 //               read        memory read at a stop (bsnes_read_memory)
 //               dump        memory dumped to a file at a stop (bsnes_dump_memory)
+//               change      a call that put values in the machine, which the server allowed
+//                           because its environment had BSNES_ALLOW_MACHINE_CHANGES=1 (guard.ts):
+//                           `args` holds what the call was given, and `at`, `smp_at`, the movie
+//                           and the frame say where and when. What runs after it is not the game's
+//                           own execution from where the movie or the power-on started
 //               Only `step` is a single step. A step made by bsnes_step_run is a `step` like any
-//               other, with via = "run". A read and a dump move no CPU: they have no cpu, pc or
+//               other, with via = "run". A read, a dump and a change move no CPU: they have no cpu, pc or
 //               next, so what reads the log for where execution went reads nothing from them.
 //   source, addr, count, bytes
 //               for read and dump: the bus, the first address as bsnes gave it, how many bytes, and
@@ -333,6 +338,17 @@ export class Recorder {
     try { status = await this.api("GET", "/status"); } catch { return {}; }
     if (!status?.paused) return {};
     return { at: status.opcodeAddr, at_line: status.disasm, smp_at: status.smpOpcodeAddr, ...this.when(status) };
+  }
+
+  /**
+   * Logs a change to the machine that the environment allowed (guard.ts): the tool, what it was
+   * given, and where and when, once bsnes has made it. What runs after it is not the game's own
+   * execution from the movie's start, and the record is how the log says so. The next paused
+   * status is news.
+   */
+  async logChange(tool: string, args: Record<string, unknown>): Promise<void> {
+    this.log.append({ tool, kind: "change", args, ...(await this.pausedAt()) });
+    this.expectStop = true;
   }
 
   /**

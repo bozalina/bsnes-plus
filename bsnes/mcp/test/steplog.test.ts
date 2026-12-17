@@ -516,6 +516,28 @@ test("a read or a dump that reaches a register bsnes changes by reading it is re
   assert.equal(records().length, 2, "another bus has no such registers");
 });
 
+test("a change to the machine that the environment allowed is a record of the tool and what it was given", async () => {
+  const { rec, fake, records } = setup();
+  rec.logMovie("bsnes_play_movie", { ...fake.breakResult("BreakpointHit"), played: "/m/a.bsv", stopped: "breakpoint", startFrame: 990 });
+  await rec.logChange("bsnes_write_memory", { source: "cpu", addr: "7E0012", data: [1, 2] });
+  const [, r] = records();
+  assert.equal(r.kind, "change");
+  assert.equal(r.tool, "bsnes_write_memory");
+  assert.deepEqual(r.args, { source: "cpu", addr: "7E0012", data: [1, 2] });
+  assert.equal(r.movie, "/m/a.bsv");
+  assert.equal(r.frame, 10);
+  assert.equal(r.at, "008000");
+  assert.ok(!("cpu" in r) && !("next" in r), "it moves no CPU");
+});
+
+test("a change is no stop: the next paused status is news", async () => {
+  const { rec, fake, records } = setup();
+  rec.logStatus("bsnes_get_status", { ...fake.breakResult("BreakpointHit"), loaded: true });
+  await rec.logChange("bsnes_set_registers", { registers: { pc: "008005" } });
+  rec.logStatus("bsnes_get_status", { ...fake.breakResult("BreakpointHit"), loaded: true });
+  assert.deepEqual(records().map(r => r.kind), ["stop", "change", "stop"]);
+});
+
 test("a read with no log answers as before", async () => {
   const fake = machine();
   const rec = new Recorder(fake.api, new StepLog(undefined));

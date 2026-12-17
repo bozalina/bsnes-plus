@@ -5,6 +5,11 @@ import { spawn } from "child_process";
 import { existsSync, readFileSync } from "fs";
 import { StepLog, Recorder, playPorts } from "./steplog.js";
 import type { Pass } from "./record.js";
+import { ALLOW_VARIABLE, refuseChange } from "./guard.js";
+
+// What a tool that puts values in the machine says of itself (see guard.ts).
+const REFUSED_UNLESS_ALLOWED =
+  `Refused unless the server's environment has ${ALLOW_VARIABLE}=1: the walk only observes.`;
 
 const BASE_URL = process.env.BSNES_API_URL ?? "http://127.0.0.1:5744";
 
@@ -320,14 +325,17 @@ server.tool(
   "'som-1.bst'). Restores the full machine snapshot — CPU/PPU/APU registers " +
   "and WRAM/VRAM/CGRAM/OAM — so you resume exactly where the state was saved. " +
   "Requires a loaded cartridge with power on (power-cycle or reach any live " +
-  "screen first). Fails with 422 if the slot's .bst file does not exist.",
+  "screen first). Fails with 422 if the slot's .bst file does not exist. " + REFUSED_UNLESS_ALLOWED,
   {
     slot: z.number().int().min(1)
       .describe("Quick-save slot number, matching the '-N.bst' filename suffix (slot 1 = <rom>-1.bst)."),
   },
   async ({ slot }) => {
+    refuseChange("bsnes_load_state");
     recorder.forgetMovie();
-    return shown(await api("POST", "/state/load", { slot }));
+    const answer = await api("POST", "/state/load", { slot });
+    await recorder.logChange("bsnes_load_state", { slot });
+    return shown(answer);
   }
 );
 
@@ -338,14 +346,17 @@ server.tool(
   "full machine snapshot: CPU/PPU/APU registers and WRAM/VRAM/CGRAM/OAM. " +
   "Requires a loaded cartridge with power on. Fails with 422 if the path does " +
   "not exist or is not a valid save state for the loaded cartridge. For the " +
-  "numbered quick-save slots (<rom>-N.bst), use bsnes_load_state instead.",
+  "numbered quick-save slots (<rom>-N.bst), use bsnes_load_state instead. " + REFUSED_UNLESS_ALLOWED,
   {
     path: z.string()
       .describe("Absolute filesystem path to a .bst save-state file, e.g. '/home/user/som-ending.bst'"),
   },
   async ({ path }) => {
+    refuseChange("bsnes_load_state_file");
     recorder.forgetMovie();
-    return shown(await api("POST", "/state/load-file", { path }));
+    const answer = await api("POST", "/state/load-file", { path });
+    await recorder.logChange("bsnes_load_state_file", { path });
+    return shown(answer);
   }
 );
 
@@ -604,7 +615,7 @@ server.tool(
   "Write one or more CPU registers or flags. Omit fields to leave them " +
   "unchanged. Pass registers as hex strings (e.g. { pc: 'C0A3F2' }) and " +
   "flags nested under a 'flags' object (e.g. { flags: { m: true } }). " +
-  "Requires the emulator to be paused.",
+  "Requires the emulator to be paused. " + REFUSED_UNLESS_ALLOWED,
   {
     registers: z.record(z.string()).optional()
       .describe("Register values as hex strings: pc, a, x, y, s, d, db, p"),
@@ -612,8 +623,11 @@ server.tool(
       .describe("Flag values as booleans: e, n, v, m, x, d, i, z, c"),
   },
   async ({ registers, flags }) => {
+    refuseChange("bsnes_set_registers");
     recorder.noteRunning();
-    return shown(await api("PUT", "/cpu/registers", { ...registers, flags }));
+    const answer = await api("PUT", "/cpu/registers", { ...registers, flags });
+    await recorder.logChange("bsnes_set_registers", { registers, flags });
+    return shown(answer);
   }
 );
 
@@ -659,7 +673,7 @@ server.tool(
   "unchanged. Pass registers as hex strings (e.g. { pc: '0200' }) and flags " +
   "nested under a 'flags' object (e.g. { flags: { c: true } }). Registers: " +
   "pc, a, x, y, sp, p. Flags: n, v, p, b, h, i, z, c. " +
-  "Requires the emulator to be paused.",
+  "Requires the emulator to be paused. " + REFUSED_UNLESS_ALLOWED,
   {
     registers: z.record(z.string()).optional()
       .describe("Register values as hex strings: pc, a, x, y, sp, p"),
@@ -667,8 +681,11 @@ server.tool(
       .describe("PSW flag values as booleans: n, v, p, b, h, i, z, c"),
   },
   async ({ registers, flags }) => {
+    refuseChange("bsnes_smp_set_registers");
     recorder.noteRunning();
-    return shown(await api("PUT", "/smp/registers", { ...registers, flags }));
+    const answer = await api("PUT", "/smp/registers", { ...registers, flags });
+    await recorder.logChange("bsnes_smp_set_registers", { registers, flags });
+    return shown(answer);
   }
 );
 
@@ -805,7 +822,7 @@ server.tool(
   "bsnes_write_memory",
   "Write bytes to a SNES memory bus. Limited to 4096 bytes per call. " +
   "Requires the emulator to be paused. Use with care — writes are live " +
-  "and immediately affect emulator state.",
+  "and immediately affect emulator state. " + REFUSED_UNLESS_ALLOWED,
   {
     source: z.enum(["cpu", "vram", "oam", "cgram", "cartrom", "cartram"])
       .describe("Memory bus to write to"),
@@ -813,15 +830,12 @@ server.tool(
     data: z.array(z.number().int().min(0).max(255))
       .describe("Byte values to write (0–255 each, max 4096 entries)"),
   },
-  async ({ source, addr, data }) => ({
-    content: [{
-      type: "text",
-      text: JSON.stringify(
-        await api("PUT", `/memory/${source}?addr=${addr}`, { data }),
-        null, 2
-      )
-    }]
-  })
+  async ({ source, addr, data }) => {
+    refuseChange("bsnes_write_memory");
+    const answer = await api("PUT", `/memory/${source}?addr=${addr}`, { data });
+    await recorder.logChange("bsnes_write_memory", { source, addr, data });
+    return shown(answer);
+  }
 );
 
 // Breakpoints

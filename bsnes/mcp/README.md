@@ -77,6 +77,15 @@ Or to run without building first:
 | `bsnes_delete_breakpoint` | Remove a breakpoint by index |
 | `bsnes_clear_breakpoints` | Remove all breakpoints |
 
+## Calls that change the machine
+
+The server refuses the calls that put values in the emulated machine that its own code did not
+compute: `bsnes_write_memory`, `bsnes_set_registers`, `bsnes_smp_set_registers`, `bsnes_load_state`
+and `bsnes_load_state_file`. With `BSNES_ALLOW_MACHINE_CHANGES=1` in its environment it allows them,
+and each one it makes is a `change` record of the step log, with what the call was given.
+Running, stepping, playing a movie, a reset, a power cycle and loading a cartridge are let through.
+`src/guard.ts` holds both lists, and a test fails while a tool is in neither.
+
 ## The step log
 
 With `BSNES_STEP_LOG_DIR` set in the server's environment to a directory, each server run writes a

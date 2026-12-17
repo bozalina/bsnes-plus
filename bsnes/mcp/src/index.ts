@@ -744,7 +744,10 @@ server.tool(
   "vram, oam, cgram, cartrom (raw ROM file), cartram (save RAM). " +
   "Count is capped at 4096. Requires the emulator to be paused. " +
   "Each read is a record of the step log (kind `read`): the bus, the address, the bytes, where " +
-  "each CPU is paused, and the movie and frame; the answer's `logged` is the record's seq.",
+  "each CPU is paused, and the movie and frame; the answer's `logged` is the record's seq. " +
+  "A cpu read that reaches a register bsnes changes by reading it is refused: the PPU ($2100-$213F), " +
+  "the APU ports ($2140-$217F), WMDATA ($2180), JOYSER0/1 ($4016/$4017), RDNMI ($4210) and TIMEUP " +
+  "($4211), in banks $00-$3F and $80-$BF.",
   {
     source: z.enum(["cpu", "apu", "apuram", "dsp", "vram", "oam", "cgram", "cartrom", "cartram"])
       .describe("Memory bus to read from"),
@@ -763,7 +766,8 @@ server.tool(
   "no data passing through the conversation. Requires the emulator to be " +
   "paused. The file is written on the bsnes host; provide an absolute path. " +
   "Each dump is a record of the step log (kind `dump`): the bus, the address, the count, the " +
-  "file, its SHA-256, and its bytes when there are no more than 4096.",
+  "file, its SHA-256, and its bytes when there are no more than 4096. A cpu dump that reaches a " +
+  "register bsnes changes by reading it is refused, as bsnes_read_memory says.",
   {
     source: z.enum(["cpu","apu","apuram","dsp","vram","oam","cgram","cartrom","cartram"])
       .describe("Memory bus to read from (use 'cpu' for WRAM/ROM/registers)"),

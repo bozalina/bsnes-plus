@@ -90,7 +90,8 @@ when a movie has been played. Every memory read the server answers is a record t
 `bsnes_read_memory` is a `read`, with the bus, the address, the bytes, where each CPU is paused and
 the movie and frame, and a `bsnes_dump_memory` is a `dump`, with its file's SHA-256 and, up to 4096
 bytes, the bytes; the answer's `logged` is the record's `seq`. A read or a dump moves no CPU and has
-no `cpu` field. Only a single step has the kind `step`, and `seq` gives the order of the records in a
+no `cpu` field. A read or dump of the S-CPU bus that reaches a register bsnes changes by reading it
+is refused and not logged; `src/registers.ts` lists those registers and why. Only a single step has the kind `step`, and `seq` gives the order of the records in a
 file. The fields are listed at the top of `src/steplog.ts`.
 
 Tests: `node_modules/.bin/tsx --test test/*.test.ts`.

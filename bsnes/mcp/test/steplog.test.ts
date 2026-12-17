@@ -505,6 +505,17 @@ test("a read bsnes refuses is not logged, and the refusal is the answer", async 
   assert.equal(records().length, 0);
 });
 
+test("a read or a dump that reaches a register bsnes changes by reading it is refused before bsnes is asked", async () => {
+  const { dir, rec, fake, records } = setup();
+  await assert.rejects(rec.read("bsnes_read_memory", "cpu", "004210", 1), /refused.*RDNMI/s);
+  await assert.rejects(rec.read("bsnes_read_memory", "cpu", "7E0012", 1).then(() => rec.read("bsnes_read_memory", "cpu", "802139", 2)), /PPU/);
+  await assert.rejects(rec.dump("bsnes_dump_memory", "cpu", "000000", 0x10000, join(dir, "bank0.bin")), /refused/);
+  assert.deepEqual(fake.calls.filter(c => c.includes("/memory/")), ["GET /memory/cpu?addr=7E0012&count=1"]);
+  assert.deepEqual(records().map(r => r.addr), ["7E0012"], "a refused read is not logged");
+  await rec.read("bsnes_read_memory", "vram", "002100", 16);
+  assert.equal(records().length, 2, "another bus has no such registers");
+});
+
 test("a read with no log answers as before", async () => {
   const fake = machine();
   const rec = new Recorder(fake.api, new StepLog(undefined));

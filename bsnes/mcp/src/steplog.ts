@@ -31,7 +31,8 @@
 //               the bytes in hex, in address order. A dump has bytes only when there are no more than
 //               4096, and has `path`, the file bsnes wrote, and `sha256`, the hash of what the file
 //               held when the server read it back; neither, when the file is on another machine.
-//               A read that bsnes refuses (the emulator running) is not logged.
+//               A read that bsnes refuses (the emulator running) is not logged, and neither is one
+//               the server refuses because it reaches a register a read changes (registers.ts).
 //   at, at_line, smp_at
 //               for read and dump: where the S-CPU is paused (its address and disassembly line), and
 //               where the SPC700 is
@@ -70,6 +71,7 @@
 import { appendFileSync, existsSync, mkdirSync, openSync, readSync, readFileSync, closeSync, fstatSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { basename, dirname, join } from "node:path";
+import { refusal } from "./registers.js";
 
 export type Cpu = "cpu" | "smp";
 export type Api = (method: "GET" | "POST" | "PUT" | "DELETE", path: string, body?: unknown) => Promise<any>;
@@ -197,6 +199,15 @@ export function playPorts(given: string | undefined, manifest: string | null, mo
     return { port1, port2 };
   }
   return (manifest !== null ? manifestPorts(manifest, moviePath) : null) ?? { port1: "joypad", port2: "none" };
+}
+
+/** Throws the refusal of a read that reaches a register bsnes changes by reading it. An address
+ *  that is no hex number is left to bsnes, which refuses it. */
+function refuseRegisters(tool: string, source: string, addr: string, count: number): void {
+  const at = parseInt(addr, 16);
+  if (Number.isNaN(at)) return;
+  const text = refusal(tool, source, at, count);
+  if (text) throw new Error(text);
 }
 
 /** A record's mem as a run's line shows it: ` | r 7E0012=34 w 7E2000=35`, or nothing for none. */
@@ -327,9 +338,11 @@ export class Recorder {
   /**
    * Reads memory and logs what was read: the bus, the address bsnes gave, the bytes, and where and
    * when. The answer is bsnes's, with `logged`, the record's seq, when the log holds it. A read
-   * bsnes refuses throws, and nothing is logged.
+   * bsnes refuses throws, and nothing is logged; so does a read that reaches a register bsnes
+   * changes when it reads it (registers.ts), which bsnes is never asked for.
    */
   async read(tool: string, source: string, addr: string, count: number): Promise<any> {
+    refuseRegisters(tool, source, addr, count);
     const answer = await this.api("GET", `/memory/${source}?addr=${addr}&count=${count}`);
     const data: number[] = Array.isArray(answer?.data) ? answer.data : [];
     const record = this.log.append({ tool, kind: "read", source, addr: answer?.addr ?? addr, count: data.length,
@@ -341,9 +354,11 @@ export class Recorder {
    * Dumps memory to a file and logs it: the bus, the address, the count, the file, the SHA-256 of
    * what the file holds, and the bytes themselves when there are no more than a read gives (4096).
    * The hash and the bytes are read back from the file, so they are absent when the file is on
-   * another machine.
+   * another machine. A dump that reaches a register bsnes changes when it reads it is refused as a
+   * read is.
    */
   async dump(tool: string, source: string, addr: string, count: number, path: string): Promise<any> {
+    refuseRegisters(tool, source, addr, count);
     const answer = await this.api("POST", `/memory/${source}/dump`, { addr, count, path });
     const fields: Record<string, unknown> = { tool, kind: "dump", source, addr: answer?.addr ?? addr, count, path };
     try {

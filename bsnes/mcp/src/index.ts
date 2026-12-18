@@ -6,6 +6,7 @@ import { existsSync, readFileSync } from "fs";
 import { StepLog, Recorder, playPorts } from "./steplog.js";
 import type { Pass } from "./record.js";
 import { ALLOW_VARIABLE, refuseChange } from "./guard.js";
+import { gateOf } from "./gate.js";
 
 // What a tool that puts values in the machine says of itself (see guard.ts).
 const REFUSED_UNLESS_ALLOWED =
@@ -54,7 +55,8 @@ const server = new McpServer({
 const stepLog = process.env.BSNES_STEP_LOG_DIR
   ? StepLog.inDirectory(process.env.BSNES_STEP_LOG_DIR)
   : new StepLog(process.env.BSNES_STEP_LOG);
-const recorder = new Recorder(api, stepLog);
+// BSNES_STEP_GATE names a command that says when there is too much stepped to step on (gate.ts).
+const recorder = new Recorder(api, stepLog, gateOf());
 const shown = (answer: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(answer, null, 2) }] });
 
 async function isBsnesRunning(): Promise<boolean> {

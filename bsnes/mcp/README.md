@@ -86,6 +86,15 @@ and each one it makes is a `change` record of the step log, with what the call w
 Running, stepping, playing a movie, a reset, a power cycle and loading a cartridge are let through.
 `src/guard.ts` holds both lists, and a test fails while a tool is in neither.
 
+## The gate on stepping
+
+`BSNES_STEP_GATE` in the server's environment names a command, run in the server's working directory,
+that says how far the stepping is ahead of the writing: the JSON `src/gate.ts` describes. While more
+instructions than its limit are stepped in unfinished units other than the one in hand, a single step,
+a step run and a step over are refused on both CPUs, and the refusal says how many there are and which
+units to write first. A step that starts in the unit in hand is never refused for the count. Without
+the variable nothing is refused.
+
 ## The step log
 
 With `BSNES_STEP_LOG_DIR` set in the server's environment to a directory, each server run writes a

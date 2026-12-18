@@ -84,6 +84,7 @@ import { appendFileSync, existsSync, mkdirSync, openSync, readSync, readFileSync
 import { createHash } from "node:crypto";
 import { basename, dirname, join } from "node:path";
 import { refusal } from "./registers.js";
+import type { Gate } from "./gate.js";
 
 export type Cpu = "cpu" | "smp";
 export type Api = (method: "GET" | "POST" | "PUT" | "DELETE", path: string, body?: unknown) => Promise<any>;
@@ -237,7 +238,8 @@ export class Recorder {
   private expectStop = true;                       // the emulator may have moved since the last record
   private last: Partial<Record<Cpu, string>> = {};
 
-  constructor(private readonly api: Api, private readonly log: StepLog) {}
+  /** gate: what refuses a single step, a step run and a step over (gate.ts), when there is one. */
+  constructor(private readonly api: Api, private readonly log: StepLog, private readonly gate?: Gate) {}
 
   /** A reset, power cycle, or cartridge or state load: the movie is no longer what is playing. */
   forgetMovie(): void { this.movie = null; this.expectStop = true; }
@@ -281,6 +283,8 @@ export class Recorder {
 
   private write(cpu: Cpu, fields: Record<string, unknown>): void {
     this.log.append(fields);
+    if ((fields.kind === "step" || fields.kind === "step_over") && fields.event === (cpu === "cpu" ? "CPUStep" : "SMPStep"))
+      this.gate?.stepped(cpu, String(fields.pc));
     this.last[cpu] = `${fields.next}/${fields.event}`;
     this.expectStop = false;
   }
@@ -300,6 +304,7 @@ export class Recorder {
                 extra: Record<string, unknown> = {}): Promise<any> {
     let b: Awaited<ReturnType<Recorder["before"]>> | null = null;
     try { b = await this.before(cpu); } catch { /* not paused: let the step itself say so */ }
+    if (kind === "step" || kind === "step_over") await this.gate?.check(tool, cpu, b?.pc);
     const answer = await this.api("POST", path);
     if (b) {
       const mem = kind === "step" || kind === "step_over" ? this.memOf(cpu, answer, b.pc) : {};
@@ -414,6 +419,8 @@ export class Recorder {
    * Single-steps a run of instructions. Before each one it stops if the instruction is outside
    * [lo, hi], is a return, or is a call (unless over_calls, which steps over it); and it stops once
    * `count` instructions have executed, or when a step ends with anything but its own step event.
+   * When the gate refuses a step the run ends there with the refusal as the reason, or throws it
+   * when nothing was stepped yet.
    * Every instruction it executes is logged as a single step. `next` is the instruction it stopped on.
    */
   async stepRun(tool: string, o: RunOptions): Promise<RunResult> {
@@ -435,6 +442,11 @@ export class Recorder {
       else if (call && !o.over_calls) stopped = "call";
       else if (steps >= o.count) stopped = "count";
       else {
+        try { await this.gate?.check(tool, cpu, b.pc); }
+        catch (e) {
+          if (steps === 0) throw e;
+          return { steps, stopped: e instanceof Error ? e.message : String(e), lines, next: shown };
+        }
         const answer = await this.api("POST", call ? over : into);
         const fields: Record<string, unknown> = { tool, kind: call ? "step_over" : "step", cpu, event: answer?.breakEvent, pc: b.pc,
                                                   bytes: b.bytes, line: b.line, regs: b.regs, ...this.memOf(cpu, answer, b.pc),
